@@ -27,6 +27,14 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+## musl C library
+
+The Linux executables of the releases are statically linked with the musl C
+library (https://musl.libc.org). musl as a whole is licensed under the
+standard MIT license, whose text is given above, with this copyright notice:
+
+Copyright © 2005-2020 Rich Felker, et al.
+
 ## Other dependencies
 
 All other dependencies are obtained from crates.io at build time under their

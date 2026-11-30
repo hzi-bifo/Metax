@@ -11,7 +11,7 @@ conda create -n metax -c zldeng metax
 conda activate metax
 ```
 
-Packages are published for `linux-64`, `linux-aarch64`, and `osx-arm64`. The package contains a single self-contained executable.
+Packages are published for `linux-64`, `linux-aarch64`, and `osx-arm64`. The package contains a single self-contained executable. The Linux executables are statically linked with the musl C library and use the mimalloc allocator, so they run on any 64-bit Linux system, whatever C library it has.
 
 ### 1.2 Build from source
 
@@ -21,7 +21,7 @@ Install Rust 1.89 or later and a C compiler, then build:
 cargo build --release
 ```
 
-The executable is written to `target/release/metax`. Add it to your `PATH` if desired:
+The executable is written to `target/release/metax`; on Linux it uses the system's C library. The static Linux executables of the releases are built with [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild), for example `cargo zigbuild --release --target x86_64-unknown-linux-musl`. Add the executable to your `PATH` if desired:
 
 ```bash
 export PATH="$PWD/target/release:$PATH"

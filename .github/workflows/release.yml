@@ -4,6 +4,8 @@ name: release
 # publishes the binaries as a GitHub release and as conda packages on a
 # personal anaconda.org channel. Nothing is compiled inside the conda recipe:
 # it only wraps binaries that were already built and smoke-tested here.
+# The Linux executables are static: they link the musl C library (built with
+# cargo-zigbuild) and need nothing from the system they run on.
 #
 # The workflow only runs when started by hand (Actions > release > Run
 # workflow, or `gh workflow run release.yml --ref <branch>`), so not every
@@ -92,10 +94,10 @@ jobs:
       matrix:
         include:
           - conda_platform: linux-64
-            target: x86_64-unknown-linux-gnu
-            runner: ubuntu-22.04
+            target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
           - conda_platform: linux-aarch64
-            target: aarch64-unknown-linux-gnu
+            target: aarch64-unknown-linux-musl
             runner: ubuntu-24.04-arm
           # Native Apple Silicon. This is the only runner that can execute the
           # arm64 binary, which is why it is worth the cost on a private repo
@@ -119,8 +121,26 @@ jobs:
         if: runner.os == 'macOS'
         run: echo "MACOSX_DEPLOYMENT_TARGET=11.0" >> "$GITHUB_ENV"
 
+      # zig supplies the musl C library and compiles the C parts (zstd, ring,
+      # mimalloc) for it. Pinned, so that a release builds as it was tested.
+      - uses: actions/setup-python@v5
+        if: runner.os == 'Linux'
+        with:
+          python-version: "3.12"
+
+      - name: Install cargo-zigbuild
+        if: runner.os == 'Linux'
+        run: python -m pip install ziglang==0.17.1 cargo-zigbuild==0.24.1
+
       - name: Build
-        run: cargo build --release --locked --bin metax --target ${{ matrix.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = Linux ]; then
+            cargo zigbuild --release --locked --bin metax --target ${{ matrix.target }}
+          else
+            cargo build --release --locked --bin metax --target ${{ matrix.target }}
+          fi
 
       - name: Stage
         shell: bash
@@ -132,9 +152,32 @@ jobs:
           strip "$dir/metax" || true
           chmod 755 "$dir/metax"
 
-      # Runs the stripped binary, which is the one that ships.
+      # A Linux executable must have no program interpreter and need no shared
+      # library, or it depends on the C library of the system it runs on.
+      - name: Check static executable
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin=dist/conda/staging/${{ matrix.conda_platform }}/metax
+          headers=$(readelf --program-headers --dynamic "$bin")
+          if grep -q -E 'INTERP|NEEDED' <<< "$headers"; then
+            echo "$headers"
+            echo "::error::$bin is not a static executable"
+            exit 1
+          fi
+
+      # Runs the stripped binary, which is the one that ships; on Linux the
+      # whole smoke test suite.
       - name: Smoke test
-        run: dist/conda/staging/${{ matrix.conda_platform }}/metax --version
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin=$PWD/dist/conda/staging/${{ matrix.conda_platform }}/metax
+          "$bin" --version
+          if [ "$RUNNER_OS" = Linux ]; then
+            METAX_BIN="$bin" smoke_tests/run_smoke_tests.sh
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
@@ -222,8 +265,8 @@ jobs:
           set -euo pipefail
           mtime=$(git log -1 --format=%ct)
           mkdir -p pack assets
-          for pair in linux-64:x86_64-unknown-linux-gnu \
-                      linux-aarch64:aarch64-unknown-linux-gnu \
+          for pair in linux-64:x86_64-unknown-linux-musl \
+                      linux-aarch64:aarch64-unknown-linux-musl \
                       osx-arm64:aarch64-apple-darwin; do
             platform=${pair%%:*}
             name=metax-v$VERSION-${pair#*:}

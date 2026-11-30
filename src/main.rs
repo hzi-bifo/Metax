@@ -78,6 +78,12 @@ use metax::{
     MetaxApp,
 };
 
+/// Allocator of executables linked with the musl C library, whose own
+/// allocator serialises threads that allocate at the same time.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// Main command-line interface structure parsed by clap.
 /// Uses derive macros for automatic argument parsing and help generation.
 #[derive(Parser, Debug)]

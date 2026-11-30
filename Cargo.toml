@@ -46,3 +46,8 @@ rand = "0.8"
 ring = { version = "0.17", default-features = false }
 zstd = "0.13"
 metam = { path = "crates/metam" }
+
+# Linux release executables link the musl C library statically; its allocator
+# serialises threads that allocate at the same time, so they use mimalloc.
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = "0.1"

@@ -7,8 +7,8 @@ DIST=${DIST:-$(cd "$HERE/.." && pwd)}
 VERSION=${VERSION:-2.1.0}
 REPO=${REPO:-$(cd "$HERE/../.." && pwd)}
 
-map_linux_64=x86_64-unknown-linux-gnu
-map_linux_aarch64=aarch64-unknown-linux-gnu
+map_linux_64=x86_64-unknown-linux-musl
+map_linux_aarch64=aarch64-unknown-linux-musl
 map_osx_arm64=aarch64-apple-darwin
 
 cp "$REPO/THIRD_PARTY_NOTICES.md" "$HERE/THIRD_PARTY_NOTICES.md"

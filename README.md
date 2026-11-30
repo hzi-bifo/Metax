@@ -11,7 +11,7 @@ conda create -n metax -c zldeng metax
 conda activate metax
 ```
 
-Packages are available for `linux-64`, `linux-aarch64` and `osx-arm64`. The package is a single self-contained executable.
+Packages are available for `linux-64`, `linux-aarch64` and `osx-arm64`. The package is a single self-contained executable. The Linux executables are static, so they run on any 64-bit Linux system, whatever C library it has.
 
 ### Compile from source
 

@@ -24,9 +24,10 @@ build:
   # from the variant config, not from the files, so it will not change on its
   # own and a stale cache would otherwise shadow the new package.
   number: 0
-  # The executable statically links its C dependencies and embeds no conda
-  # prefix, so there is nothing to relocate. Relocation would rewrite the
-  # Mach-O and invalidate the ad-hoc signature that arm64 macOS requires.
+  # The executable statically links its C dependencies (on Linux also the C
+  # library) and embeds no conda prefix, so there is nothing to relocate.
+  # Relocation would rewrite the Mach-O and invalidate the ad-hoc signature
+  # that arm64 macOS requires.
   dynamic_linking:
     binary_relocation: false
   prefix_detection:
