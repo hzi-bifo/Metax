@@ -776,7 +776,10 @@ impl ProfilerConfig {
     }
 
     /// Whether `classify.txt.gz` is written: when requested, for any database
-    /// except a fractional one.
+    /// except a fractional one, whose index holds only the sampled part of each
+    /// genome of at least 500 kb: the reads from the rest of such a genome do
+    /// not map to it and would be missing from the file or listed under related
+    /// taxa.
     /// Warns when the database has marker-gene references, because the file
     /// then lists only the reads placed on those genes for their species.
     /// `has_scaled_genomes` stands in for the fractional flag when no database
@@ -789,7 +792,7 @@ impl ProfilerConfig {
         if database.map_or(has_scaled_genomes, |database| database.is_fractional) {
             log::warn!(
                 target: "PROFILER",
-                "classify.txt.gz is not written for a fractional database."
+                "classify.txt.gz is not written for a fractional database: its index holds only the sampled part of each genome of at least 500 kb, so the reads from the rest of such a genome would be missing from the file or listed under related taxa."
             );
             return false;
         }
