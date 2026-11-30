@@ -23,9 +23,11 @@
 //!   above genus, or shared among the tied genera with genus rows.
 //!
 //! Shares on taxa without a row in the profile are dropped and the others
-//! renormalised; a fragment without any is not written, and no file is written
-//! for a fractional database. Rows follow the mapping
-//! file's read order.
+//! renormalised; a fragment without any is not written. Rows follow the
+//! mapping file's read order. Like the profile, the file holds only the
+//! fragments on what the index holds of a genome: on a marker genome those on
+//! its genes, on a fractional database those on the sampled part of each
+//! genome of at least 500 kb.
 //!
 //! Summed over the file, a taxon's shares equal its reads in the profile
 //! (column 4), as the profile counts each fragment the same way, except where

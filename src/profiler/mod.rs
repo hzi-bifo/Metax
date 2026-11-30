@@ -775,15 +775,14 @@ impl ProfilerConfig {
         }
     }
 
-    /// Whether `classify.txt.gz` is written: when requested, for any database
-    /// except a fractional one, whose index holds only the sampled part of each
-    /// genome of at least 500 kb: the reads from the rest of such a genome do
-    /// not map to it and would be missing from the file or listed under related
-    /// taxa.
-    /// Warns when the database has marker-gene references, because the file
-    /// then lists only the reads placed on those genes for their species.
-    /// `has_scaled_genomes` stands in for the fractional flag when no database
-    /// metadata is loaded.
+    /// Whether `classify.txt.gz` is written: when requested. The file lists
+    /// the reads that the profile counts, so it warns when they are only a part
+    /// of each genome's reads: on a fractional database, the reads on the
+    /// sampled part of each genome of at least 500 kb (the reads from the rest
+    /// do not map to it, and some reach related taxa), and for species
+    /// represented by marker genes, the reads on those genes; a database can
+    /// be both. `has_scaled_genomes` stands in for the fractional flag when no
+    /// database metadata is loaded.
     pub(crate) fn writes_classifications(&self, has_scaled_genomes: bool) -> bool {
         if !self.save_classifications {
             return false;
@@ -792,9 +791,8 @@ impl ProfilerConfig {
         if database.map_or(has_scaled_genomes, |database| database.is_fractional) {
             log::warn!(
                 target: "PROFILER",
-                "classify.txt.gz is not written for a fractional database: its index holds only the sampled part of each genome of at least 500 kb, so the reads from the rest of such a genome would be missing from the file or listed under related taxa."
+                "The database is fractional: classify.txt.gz lists only the reads placed on the sampled part of each genome of at least 500 kb, not the reads from the rest of such a genome, which do not map to it; some of them can be listed under related taxa whose sampled segments they reach. Use profile.txt for abundances."
             );
-            return false;
         }
         if database.is_some_and(|database| {
             database
@@ -1297,7 +1295,7 @@ mod chunk_basis_tests {
     }
 
     #[test]
-    fn classifications_are_written_for_every_database_except_fractional_ones() {
+    fn classifications_are_written_for_every_database() {
         let reference = |reference_type| ReferenceMetadata {
             name: "ref".to_string(),
             length: 1_000,
@@ -1327,10 +1325,12 @@ mod chunk_basis_tests {
         cfg.db_metadata = database(&[ReferenceType::Genome, ReferenceType::Markers], false);
         assert!(cfg.writes_classifications(false));
         cfg.db_metadata = database(&[ReferenceType::Genome], true);
-        assert!(!cfg.writes_classifications(false));
+        assert!(cfg.writes_classifications(false));
+        cfg.db_metadata = database(&[ReferenceType::Genome, ReferenceType::Markers], true);
+        assert!(cfg.writes_classifications(false));
 
         cfg.db_metadata = None;
         assert!(cfg.writes_classifications(false));
-        assert!(!cfg.writes_classifications(true));
+        assert!(cfg.writes_classifications(true));
     }
 }

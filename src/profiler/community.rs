@@ -1139,7 +1139,7 @@ mod tests {
     }
 
     #[test]
-    fn no_classifications_are_written_for_a_fractional_database() {
+    fn classifications_are_written_for_full_and_fractional_databases() {
         let directory = tempfile::tempdir().unwrap();
         for fractional in [false, true] {
             let prefix = directory.path().join(format!("fractional-{fractional}"));
@@ -1169,7 +1169,7 @@ mod tests {
             profiler.profile(mapping_data).unwrap();
             let written =
                 Path::new(&format!("{}.classify.txt.gz", prefix.to_string_lossy())).exists();
-            assert_eq!(written, !fractional);
+            assert!(written, "fractional {fractional}");
         }
     }
 

@@ -621,7 +621,18 @@ run_metax profile \
   --min-mapped-fraction 0.50
 assert_exists "$WORK/frac.profile.txt"
 assert_exists "$WORK/frac.mapping.tsv.gz"
-assert_not_exists "$WORK/frac.classify.txt.gz"
+# On a fractional database the per-read file lists the reads on the sampled part of each genome, with a warning;
+# summed over the file, a taxon's shares are its reads in the profile.
+assert_exists "$WORK/frac.classify.txt.gz"
+grep -q "The database is fractional: classify.txt.gz lists only" "$WORK/frac.log"
+if ! awk -F '\t' '
+  NR == FNR { if (!/^#/) { n = split($4, taxa, ";"); split($5, shares, ";"); for (i = 1; i <= n; i++) summed[taxa[i]] += shares[i] } next }
+  !/^#/ { rows++; if (sprintf("%.5f", summed[$2]) != $4) bad = 1 }
+  END { exit (bad || !rows) }
+' <(gzip -dc "$WORK/frac.classify.txt.gz") "$WORK/frac.profile.txt"; then
+  echo "the classifications on the fractional database do not sum to the reads of its profile" >&2
+  exit 1
+fi
 if ! gzip -cd "$WORK/frac.mapping.tsv.gz" | awk -F '\t' '
   $1 == "#metax_mapping_database" && $2 == "fractional=true" && $3 ~ /^sequences=[1-9][0-9]*$/ && $4 ~ /^genomes=[1-9][0-9]*$/ { db_meta = 1 }
   !/^#/ {

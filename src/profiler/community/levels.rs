@@ -248,8 +248,8 @@ fn profile_levels(profiler: &Profiler, data: MappingData) -> Result<()> {
             "the profiler takes Illumina reads, single-end or paired, or single-end long reads"
         )
     })?;
-    // With `--save-classification` (not on a fractional database), each level
-    // keeps how it shares the fragments.
+    // With `--save-classification`, each level keeps how it shares the
+    // fragments.
     let classify_path = classification_path(cfg, &data);
     // Units labelled above species: the taxa of references whose most
     // specific label is a genus, family or higher taxon. Their genomes form
@@ -3067,8 +3067,7 @@ fn write_profile(cfg: &ProfilerConfig, header: &str, rows: &[ProfileRow]) -> Res
     Ok(())
 }
 
-/// Path of the per-read classifications, when they are requested and can
-/// be written for this database.
+/// Path of the per-read classifications, when they are requested.
 fn classification_path(cfg: &ProfilerConfig, data: &MappingData) -> Option<String> {
     cfg.writes_classifications(data.has_scaled_genomes)
         .then(|| {

@@ -235,7 +235,7 @@ Behavior:
 - Larger genomes are sampled reproducibly using genome-specific seeds, with segments distributed across contigs approximately uniformly. A genome whose contigs cannot supply the target from segments of `--segment-length` bases takes its longest contigs instead, from their start.
 - The full genome size and the effective indexed size are stored separately.
 
-During profiling with a fractional index, coverage and depth use the effective indexed sequence, and a taxon's reads (profile column 4) are the reads on the indexed segments of its genome. Only the unclassified estimate (§7.12) counts them as a full index would have: times `full_size / effective_size` of their genome, 1 for a genome kept whole. `metax_db.tsv.gz` lists both sizes for every genome. Per-read classification output is not written for fractional databases (§6.3).
+During profiling with a fractional index, coverage and depth use the effective indexed sequence, and a taxon's reads (profile column 4) are the reads on the indexed segments of its genome. Only the unclassified estimate (§7.12) counts them as a full index would have: times `full_size / effective_size` of their genome, 1 for a genome kept whole. `metax_db.tsv.gz` lists both sizes for every genome. Per-read classification (§6.3) lists, like column 4, only the reads on the sampled part of each genome, and the log warns.
 
 ### 4.3 Marker-gene and mixed databases
 
@@ -619,7 +619,7 @@ Every decisions table has these 31 columns, whatever the reads, the database and
 
 `<prefix>.classify.txt.gz` is gzip-compressed and tab-separated. It opens with a `#metax_classify` line with the fields of §6.1 from `version` to `host`, then the column names. It has one row per read and five columns: `read_id`; `taxid` and `rank` of its largest share; `taxids`, the taxids of its shares; and `shares`, in the same order, largest first, with five decimals. Several taxids or shares are separated by `;`, and a read with a single share has share `1`.
 
-The shares are the ones the profile's rows count the read with. Shares on taxa without a profile row are dropped and the others renormalised, and a read without any share is not written. For a species represented by marker genes, the file lists only the reads placed on those genes, and the log says so. The file is not written for a fractional database: its index holds only the sampled part of each genome of at least 500 kb (§4.2), so the reads from the rest of such a genome do not map to it; they would be missing from the file or listed under related taxa whose indexed segments they reach.
+The shares are the ones the profile's rows count the read with. Shares on taxa without a profile row are dropped and the others renormalised, and a read without any share is not written. Like the profile's column 4, the file holds only the reads on what the index holds of a genome, and the log warns when that is only a part of the genome's reads: for a species represented by marker genes, the file lists only the reads placed on those genes (§4.3); on a fractional database, only the reads placed on the sampled part of each genome of at least 500 kb (§4.2). The reads from the rest of such a genome do not map to it, and some of them can be listed under related taxa whose sampled segments they reach. In a mixed database each kind of genome follows its own rule.
 
 ### 6.4 Mapping file
 
@@ -948,7 +948,7 @@ metax profile -d db_frac_10 -i R1.fastq.gz -I R2.fastq.gz -o sample_frac -t 32 -
 ## 9. Limitations
 
 - The built-in mapper is a coordinate mapper, not a full base-level aligner, and normal runs do not produce SAM. Metax profiles only its own coordinate mappings.
-- Per-read classification is not written for fractional databases, whose index lacks the unsampled part of each genome of at least 500 kb (§6.3).
+- On marker-gene and fractional databases, per-read classification lists only the reads on the indexed part of each genome (§6.3).
 - A reference that consists mostly of foreign DNA can produce a false row above species (§7.8).
 - A genus missing from the database can be reported as a close sister genus (§7.8).
 - The identity margin also reports at genus, or leaves out, a species present only as a strain that has diverged clearly from every reference of its species (§7.10).
