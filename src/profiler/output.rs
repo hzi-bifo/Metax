@@ -64,7 +64,14 @@ pub(crate) struct ProfileRow {
     pub(crate) taxname: String,
     pub(crate) taxid: u32,
     pub(crate) rank: String,
-    pub(crate) equivalent_mapcount: f64,
+    /// Reads resolved to the row's taxon on its indexed sequence, a read pair
+    /// counting once: column 4.
+    pub(crate) reads: f64,
+    /// The reads a full index would have given the row: `reads` times the full
+    /// size over the indexed size of its genome on a fractional database,
+    /// `reads` for a genome indexed whole. Only the unclassified estimate
+    /// counts them.
+    pub(crate) full_index_reads: f64,
     pub(crate) depth: f64,
     pub(crate) abundance: f64,
     pub(crate) breadth: f64,
@@ -103,7 +110,8 @@ impl ProfileRow {
     /// Add the reads and depth of `other` to this row; its coverage, best-fit
     /// genome and identity stay this row's.
     pub(crate) fn add_reads_and_depth(&mut self, other: &ProfileRow) {
-        self.equivalent_mapcount += other.equivalent_mapcount;
+        self.reads += other.reads;
+        self.full_index_reads += other.full_index_reads;
         self.depth += other.depth;
     }
 
@@ -114,7 +122,7 @@ impl ProfileRow {
         fields.push(self.taxname.clone());
         fields.push(self.taxid.to_string());
         fields.push(self.rank.clone());
-        fields.push(format_five(self.equivalent_mapcount));
+        fields.push(format_five(self.reads));
         fields.push(format_five(self.depth));
         fields.push(format_five(self.abundance));
         fields.push(format_five(self.breadth));
@@ -176,7 +184,8 @@ mod tests {
             taxname: "Species A".to_string(),
             taxid: 101,
             rank: "species".to_string(),
-            equivalent_mapcount: 3.0,
+            reads: 3.0,
+            full_index_reads: 3.0,
             depth: 0.2,
             abundance: 0.25,
             breadth: 0.1,

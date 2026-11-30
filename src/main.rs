@@ -320,7 +320,7 @@ struct ProfileArgs {
         action = ArgAction::SetTrue,
         conflicts_with = "host",
         help_heading = "Above-species and low-map behavior",
-        help = "Estimate the share of the input reads, a read pair counting once, that the profile does not explain, and write it on the profile's first line (input_reads, estimated_unclassified_percent). Species represented by marker genes count as their whole genome, from the genome size declared in the reference FASTA. Off by default; not with --host."
+        help = "Estimate the share of the input reads, a read pair counting once, that the profile does not explain, and write it on the profile's first line (input_reads, estimated_unclassified_percent). Reads on a fractional database count as a full index would have given them, and species represented by marker genes as their whole genome, from the genome size declared in the reference FASTA. Off by default; not with --host."
     )]
     estimate_unclassified: bool,
 
@@ -409,7 +409,7 @@ struct ProfileArgs {
         long = "min-reads",
         value_name = "N",
         help_heading = "Coverage evidence and filters",
-        help = "Minimum reads of a taxon in the profile, as full-index equivalents (a species counts with its genome rows). A taxon below it is dropped and its reads go to no other taxon."
+        help = "Minimum reads of a taxon in the profile, as counted in its column 4 (a species counts with its genome rows). A taxon below it is dropped and its reads go to no other taxon."
     )]
     min_reads: Option<usize>,
 

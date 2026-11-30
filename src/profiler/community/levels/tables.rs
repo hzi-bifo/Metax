@@ -41,11 +41,11 @@
 //!   profile; genus rows: the row whose evidence the genus row of the profile
 //!   shows (otherwise the one with most unique reads); rows above genus:
 //!   `true`;
-//! - `reads`: observed reads behind the evidence, a read pair counting once,
-//!   not scaled like column 4 of the profile: species rows: reads resolved to
-//!   the species and placed on the genome; strain rows: reads the genome EM
-//!   resolves to the genome; genus and higher rows: the fragments placed on the
-//!   genome (for species reported at the genus, their reads);
+//! - `reads`: observed reads behind the evidence, a read pair counting once:
+//!   species rows: reads resolved to the species and placed on the genome;
+//!   strain rows: reads the genome EM resolves to the genome; genus and higher
+//!   rows: the fragments placed on the genome (for species reported at the
+//!   genus, their reads);
 //! - `depth` to `chunk_pvalue`: the coverage on `genome` and the chunk-breadth
 //!   cutoff of the tests (as in the profile; ratios to four decimals);
 //! - `candidate_reads`, `won_reads`: reads whose read group in the first EM
@@ -234,8 +234,7 @@ impl FinalRows {
             strains: HashMap::new(),
             taxa: HashMap::new(),
         };
-        let amount =
-            |row: &crate::profiler::output::ProfileRow| [row.equivalent_mapcount, row.abundance];
+        let amount = |row: &crate::profiler::output::ProfileRow| [row.reads, row.abundance];
         for block in blocks {
             if !block.unit {
                 if let Some(row) = &block.taxon {
@@ -1241,7 +1240,7 @@ mod tests {
             format!("Taxon {taxid}"),
             taxid,
             rank,
-            (reads, 1.0),
+            (reads, 1.0, 1.0),
             &EvidenceCoverage::default(),
             (genome, Arc::from(format!("GCF_{genome}"))),
             (f64::NAN, f64::NAN),
@@ -2046,7 +2045,7 @@ mod tests {
                 let row = block.taxon.as_ref().unwrap();
                 let found = kept_decided(&row.rank, block.taxid);
                 assert_eq!(found.len(), 1, "{}", block.taxid);
-                assert_eq!(found[0]["final_reads"], five(row.equivalent_mapcount));
+                assert_eq!(found[0]["final_reads"], five(row.reads));
                 assert_eq!(found[0]["final_abundance"], five(row.abundance));
                 matched += 1;
                 continue;
@@ -2056,7 +2055,7 @@ mod tests {
             let total = species_row
                 .into_iter()
                 .chain(&block.genomes)
-                .fold(0.0, |total, row| total + row.equivalent_mapcount);
+                .fold(0.0, |total, row| total + row.reads);
             assert_eq!(found[0]["final_reads"], five(total));
             matched += 1;
             for row in &block.genomes {
@@ -2069,7 +2068,7 @@ mod tests {
                     .collect::<Vec<_>>();
                 assert_eq!(found.len(), 1, "{genome}");
                 assert_eq!(found[0]["taxid"], row.taxid.to_string());
-                assert_eq!(found[0]["final_reads"], five(row.equivalent_mapcount));
+                assert_eq!(found[0]["final_reads"], five(row.reads));
                 assert_eq!(found[0]["final_abundance"], five(row.abundance));
                 matched += 1;
             }

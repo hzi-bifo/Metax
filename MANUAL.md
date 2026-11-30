@@ -231,11 +231,11 @@ Options:
 
 Behavior:
 
-- Genomes smaller than 500 kb are kept whole.
+- Genomes smaller than 500 kb, and marker genomes (§4.3), are kept whole.
 - Larger genomes are sampled reproducibly using genome-specific seeds, with segments distributed across contigs approximately uniformly. A genome whose contigs cannot supply the target from segments of `--segment-length` bases takes its longest contigs instead, from their start.
 - The full genome size and the effective indexed size are stored separately.
 
-During profiling with a fractional index, coverage and depth use the effective indexed sequence, and assigned-read support is scaled per genome by `full_size / effective_size` before taxonomic aggregation. Fully indexed genomes keep a factor of 1. Per-read classification output is unavailable for fractional databases.
+During profiling with a fractional index, coverage and depth use the effective indexed sequence, and a taxon's reads (profile column 4) are the reads on the indexed segments of its genome. Only the unclassified estimate (§7.12) counts them as a full index would have: times `full_size / effective_size` of their genome, 1 for a genome kept whole. `metax_db.tsv.gz` lists both sizes for every genome. Per-read classification output is unavailable for fractional databases.
 
 ### 4.3 Marker-gene and mixed databases
 
@@ -537,7 +537,7 @@ Columns, with `NA` where a value does not apply. Numbers have five decimals, and
 | 1 | `name` | taxon name |
 | 2 | `taxid` | taxid; a genome row without a strain taxid carries its species' taxid |
 | 3 | `rank` | rank of the row |
-| 4 | `reads` | reads, as full-index equivalents (on a fractional database scaled up by the indexed share of the row's genome; for a marker genome, the reads on its marker genes) |
+| 4 | `reads` | reads resolved to the taxon, a read pair counting once, on its indexed sequence: on a fractional database the reads on the indexed segments of its genome (§4.2), for a marker genome the reads on its marker genes (§4.3) |
 | 5 | `depth` | depth from abundance estimation, a read pair counted once (§7.11) |
 | 6 | `abundance` | relative abundance in percent, over the rows of the profile |
 | 7 | `breadth` | observed breadth on the row's genome |
@@ -553,6 +553,8 @@ Columns, with `NA` where a value does not apply. Numbers have five decimals, and
 | 17 | `estimated_ani` | estimated average nucleotide identity of the sample's strain to that genome, at most 1: the mean identity relative to the sample's baseline identity |
 
 Every profile has these 17 columns, whatever the reads, the database and the options; only `--host` adds columns. The options and the database change the rows instead: `--strain` adds genome rows of rank `strain` (§7.9), `--estimate-unclassified` adds two fields to the first line, and on a marker-gene or fractional database columns 4, 10 and 11 count as stated above.
+
+Column 4 counts only the reads on what the index holds of a genome, so read counts depend on genome size, on the share of a genome that a fractional index samples and on whether a genome is represented by marker genes; in a mixed database each row counts by its own genome's kind. Compare taxa by abundance (column 6), which allows for all of these.
 
 What columns 7 to 17 describe depends on the row:
 
@@ -591,7 +593,7 @@ Columns, with `NA` where a value does not apply:
 | `parent_taxid` | the species of a strain, the genus of a species, the family of a genus |
 | `genome` | the genome the row's evidence is measured on |
 | `decided` | `true` on the row the taxon's decision rests on: for a species, the genome it is reported on when kept, otherwise its genome with most reads; for strains, each genome with a row in the profile; for a genus, the row whose evidence the profile shows, otherwise the one with most unique reads; `true` on rows above genus |
-| `reads` | observed reads behind the evidence, not scaled. A strain row counts all reads resolved to the genome, and a row for species reported at the genus their summed EM reads |
+| `reads` | observed reads behind the evidence. A strain row counts all reads resolved to the genome, and a row for species reported at the genus their summed EM reads |
 | `depth`, `breadth`, `expected_breadth` | coverage on `genome` |
 | `oebr` | observed over expected breadth |
 | `fixed_chunk_breadth`, `flex_chunk_breadth`, `expected_flex_chunk_breadth` | chunk coverage on `genome` |
@@ -834,13 +836,13 @@ On a fractional database, reads not placed at a species are not reported above s
 
 Each read adds depth to its candidates: its mapped bases, for a pair those of its first mate, over the genome size, which for a fractional index is the effective indexed size. For a taxon kept by the coverage evidence this is the size of its best-fit genome (§7.9), whichever of its genomes the read placed best on, so that its abundance comes from the genome its presence is reported on. A read on a marker gene adds its length, for a pair that of its first mate, also when it is clipped at the end of the gene, over `Σ placements(L_i)` for the genome's genes of lengths `L_i` (§7.4); for a long read these are the placements of its own length rather than of the median, since long reads differ widely in length, and a read adds this for every gene of the genome it covers. A genome of `G` bases offers about `G` placements, so this is the depth of the whole genome, comparable with the depth of a genome taxon. When no gene of a marker genome can hold a read of the sample's length, its reads add mapped bases over the summed gene length.
 
-Abundance is the depth of each row, normalised over the rows left after the filters. Read counts are full-index equivalents.
+Abundance is the depth of each row, normalised over the rows left after the filters. Read counts are the reads on the indexed sequences (§6.1).
 
-`--min-reads N` drops a taxon whose rows hold fewer than `N` reads, as full-index equivalents, a species counted with its genome rows. `--min-breadth F` drops a taxon whose breadth is below `F`. The reads of a dropped taxon go to no other taxon.
+`--min-reads N` drops a taxon whose rows hold fewer than `N` reads (column 4), a species counted with its genome rows. `--min-breadth F` drops a taxon whose breadth is below `F`. The reads of a dropped taxon go to no other taxon.
 
 ### 7.12 Unclassified estimate
 
-With `--estimate-unclassified`, Metax estimates how much of the input the profile does not explain. Every row explains the reads in its column 4, which for a fractional database are already full-index equivalents. A species represented only by marker genomes explains more than its reads on the marker genes: a genome of declared size `G` offers `placements(G)` read placements against `Σ placements(L_i)` for its genes of lengths `L_i`, with the placements per sequence of §7.4. The placements of the genes count a read on every gene it covers, so the ratio is multiplied by the gene hits per read of the reads resolved to the genome (above 1 where the two mates of a pair lie on two genes). Its reads are multiplied by that ratio, averaged over its marker genomes. Long reads differ in length and can cover several genes, so for them the ratio is measured on the reads resolved to the species' marker genomes. Only genes that need all `a` bases from a read (`⌊L/2⌋ + 1 ≥ a`, §7.4) count: a read's hits on them are found reliably, while hits on shorter genes, which need only more than half of the gene, are often missed. Each hit of a read of length `R` on such a gene stands for `placements(G) / Σ placements(L_i)` whole-genome reads at that length, summed over these genes, and the ratio is their sum over the number of reads. A species that also has genome references counts its reads as they are. Then
+With `--estimate-unclassified`, Metax estimates how much of the input the profile does not explain. Every row explains the reads in its column 4; on a fractional database, those reads times `full_size / effective_size` of the row's genome, the reads a full index would have given it (§4.2). A species represented only by marker genomes explains more than its reads on the marker genes: a genome of declared size `G` offers `placements(G)` read placements against `Σ placements(L_i)` for its genes of lengths `L_i`, with the placements per sequence of §7.4. The placements of the genes count a read on every gene it covers, so the ratio is multiplied by the gene hits per read of the reads resolved to the genome (above 1 where the two mates of a pair lie on two genes). Its reads are multiplied by that ratio, averaged over its marker genomes. Long reads differ in length and can cover several genes, so for them the ratio is measured on the reads resolved to the species' marker genomes. Only genes that need all `a` bases from a read (`⌊L/2⌋ + 1 ≥ a`, §7.4) count: a read's hits on them are found reliably, while hits on shorter genes, which need only more than half of the gene, are often missed. Each hit of a read of length `R` on such a gene stands for `placements(G) / Σ placements(L_i)` whole-genome reads at that length, summed over these genes, and the ratio is their sum over the number of reads. A species that also has genome references counts its reads as they are. Then
 
 ```text
 unclassified share = 1 − min(1, explained reads / input reads)

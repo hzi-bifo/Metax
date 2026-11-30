@@ -55,8 +55,9 @@
 //!    ([`host`]); `--min-reads` and `--min-breadth` drop a taxon whose rows
 //!    hold fewer reads (a species with its genome rows) or whose breadth is
 //!    lower ([`drop_below_minimums`]). Abundance is normalised over the rows
-//!    left. Read counts are full-index equivalents: on a fractional database
-//!    they are scaled up by each genome's indexed share.
+//!    left. A row's reads are those resolved to its taxon on the indexed
+//!    sequences; on a fractional database it also keeps the reads a full index
+//!    would have given it, which only the unclassified estimate counts.
 //! 10. **Outputs.** The profile opens with two `#` lines: the run's metadata
 //!     and the column names. `--save-decisions` writes
 //!     `<prefix>.decisions.tsv`, how every taxon judged at every rank was
@@ -84,9 +85,7 @@ use crate::profiler::output::{BestFitReport, ProfileRow, HOST_COLUMNS, PROFILE_C
 use crate::profiler::pathogen::load_pathogen_table;
 use crate::profiler::rollup::GenomeLayout;
 use crate::profiler::unclassified::{self, GenomeReads};
-use crate::profiler::{
-    equivalent_read_count_passes_minimum, ProfileRank, Profiler, ProfilerConfig,
-};
+use crate::profiler::{read_count_passes_minimum, ProfileRank, Profiler, ProfilerConfig};
 
 mod classify;
 mod genomes;
@@ -333,7 +332,7 @@ fn profile_levels(profiler: &Profiler, data: MappingData) -> Result<()> {
                     names.taxon(row.taxid),
                     row.taxid,
                     row.rank.as_str(),
-                    (row.reads, row.depth),
+                    (row.reads, 1.0, row.depth),
                     &row.measured.coverage,
                     names.genome_entry(row.measured.genome()),
                     (f64::NAN, f64::NAN),
@@ -766,10 +765,11 @@ impl Run<'_> {
     /// ([`higher`]), when the levels above species run (not with
     /// `--strict-coverage`); not on a fractional database, where the reads of a
     /// genome missing from the database land on the indexed segments of many
-    /// relatives and cannot be counted as full-index equivalents. On noisy long reads, the fragments without a species-level
-    /// candidate (`unmatched`) whose best match is a kept species are that
-    /// species' reads, credited to it ([`credited_reads`]), not reads of the
-    /// levels above species. Returns the levels above species when they ran,
+    /// relatives, so that no one genome's indexed share tells how many reads
+    /// they stand for. On noisy long reads, the fragments without a
+    /// species-level candidate (`unmatched`) whose best match is a kept species
+    /// are that species' reads, credited to it ([`credited_reads`]), not reads
+    /// of the levels above species. Returns the levels above species when they ran,
     /// and the fragments to credit.
     fn place_above_species(
         &self,
@@ -1030,9 +1030,10 @@ impl Run<'_> {
             }
             let found = genome_result.species.get(&taxid);
             let genome = &species.genomes[&assembly_id];
-            // Full-index-equivalent fragments, and the depth of the species'
-            // bases on its genome; a species on a marker genome has no genome
-            // rows and takes the depth its fragments add there.
+            // The full-index scale of the species' genome (for the unclassified
+            // estimate), and the depth of the species' bases on its genome; a
+            // species on a marker genome has no genome rows and takes the depth
+            // its fragments add there.
             let scale = genome.assembly.sampling_scale.max(1.0);
             let depth = |bases: f64| {
                 amounts
@@ -1079,7 +1080,7 @@ impl Run<'_> {
                         names.taxon(genus),
                         genus,
                         "genus",
-                        (reads * scale, depth(bases)),
+                        (reads, scale, depth(bases)),
                         coverage,
                         names.genome_entry(assembly_id),
                         (f64::NAN, f64::NAN),
@@ -1097,7 +1098,7 @@ impl Run<'_> {
                     names.taxon(taxid),
                     taxid,
                     rank,
-                    (reads * scale, depth(species_bases)),
+                    (reads, scale, depth(species_bases)),
                     coverage,
                     names.genome_entry(assembly_id),
                     identity,
@@ -1118,11 +1119,11 @@ impl Run<'_> {
                     strain_taxid,
                     "strain",
                     (
-                        strain.reads
-                            * species
-                                .genomes
-                                .get(&strain.assembly_id)
-                                .map_or(1.0, |g| g.assembly.sampling_scale.max(1.0)),
+                        strain.reads,
+                        species
+                            .genomes
+                            .get(&strain.assembly_id)
+                            .map_or(1.0, |g| g.assembly.sampling_scale.max(1.0)),
                         strain.bases / strain.asm_len.max(1.0),
                     ),
                     &strain.coverage,
@@ -2509,18 +2510,18 @@ impl TaxonBlock {
             + self.genomes.iter().map(|s| s.depth).sum::<f64>()
     }
 
-    /// Full-index-equivalent reads of the taxon's rows.
+    /// Reads of the taxon's rows (column 4).
     fn reads(&self) -> f64 {
         self.taxon
             .iter()
             .chain(&self.genomes)
-            .fold(0.0, |total, row| total + row.equivalent_mapcount)
+            .fold(0.0, |total, row| total + row.reads)
     }
 }
 
 /// `--min-reads` and `--min-breadth`: a taxon is dropped from the profile when
-/// its rows hold fewer full-index-equivalent reads (a species counting with its
-/// genome rows), or when its breadth is lower.
+/// its rows hold fewer reads (column 4; a species counting with its genome
+/// rows), or when its breadth is lower.
 struct Minimums {
     reads: Option<usize>,
     breadth: Option<f64>,
@@ -2539,7 +2540,7 @@ impl Minimums {
         let below = BelowMinimum {
             reads: self
                 .reads
-                .filter(|_| !equivalent_read_count_passes_minimum(reads, self.reads))
+                .filter(|_| !read_count_passes_minimum(reads, self.reads))
                 .map(|minimum| (reads, minimum)),
             breadth: self
                 .breadth
@@ -2878,12 +2879,15 @@ fn add_rows_above_species(
     }
 }
 
-/// One profile row; `amount` is `(reads, depth)`.
+/// One profile row; `amount` is `(reads, scale, depth)`: the reads resolved to
+/// the taxon on its indexed sequence; the full size over the indexed size of
+/// the row's genome (1 for a genome indexed whole), which turns them into the
+/// full-index reads of the unclassified estimate; and the depth.
 fn profile_row(
     name: String,
     taxid: u32,
     rank: &str,
-    (reads, depth): (f64, f64),
+    (reads, scale, depth): (f64, f64, f64),
     coverage: &EvidenceCoverage,
     (assembly_id, genome): (u32, Arc<str>),
     identity: (f64, f64),
@@ -2892,7 +2896,8 @@ fn profile_row(
         taxname: name,
         taxid,
         rank: rank.to_string(),
-        equivalent_mapcount: reads,
+        reads,
+        full_index_reads: reads * scale,
         depth,
         abundance: 0.0,
         breadth: coverage.breadth,
@@ -3318,7 +3323,7 @@ mod tests {
                 rank.to_string(),
                 taxid,
                 rank,
-                (reads, 1.0),
+                (reads, 1.0, 1.0),
                 &EvidenceCoverage::default(),
                 (1, Arc::from("GCF_1")),
                 (f64::NAN, f64::NAN),
@@ -3338,13 +3343,46 @@ mod tests {
     }
 
     #[test]
+    fn minimum_reads_compare_the_reads_in_column_4() {
+        // A species on a genome indexed at a tenth: 20 reads, 200 for a full index. --min-reads 100 compares
+        // the 20.
+        let row = profile_row(
+            "species".to_string(),
+            1,
+            "species",
+            (20.0, 10.0, 1.0),
+            &EvidenceCoverage::default(),
+            (1, Arc::from("GCF_1")),
+            (f64::NAN, f64::NAN),
+        );
+        assert_eq!((row.reads, row.full_index_reads), (20.0, 200.0));
+        let mut blocks = vec![TaxonBlock {
+            taxid: 1,
+            taxon: Some(row),
+            genomes: Vec::new(),
+            breadth: 0.9,
+            unit: true,
+        }];
+        let minimums = Minimums {
+            reads: Some(100),
+            breadth: None,
+        };
+        let dropped = drop_below_minimums(&mut blocks, &minimums);
+        assert!(blocks.is_empty());
+        assert_eq!(
+            dropped[&1].reason(),
+            "removed by --min-reads: 20.00 reads < 100"
+        );
+    }
+
+    #[test]
     fn taxa_below_a_minimum_are_dropped_with_their_genome_rows() {
         let row = |rank: &str, reads: f64| {
             profile_row(
                 rank.to_string(),
                 1,
                 rank,
-                (reads, 1.0),
+                (reads, 1.0, 1.0),
                 &EvidenceCoverage::default(),
                 (1, Arc::from("GCF_1")),
                 (f64::NAN, f64::NAN),
@@ -3440,7 +3478,7 @@ mod tests {
                 name.to_string(),
                 1,
                 "species",
-                (10.0, 1.0),
+                (10.0, 1.0, 1.0),
                 &coverage,
                 (1, Arc::from("GCF_1")),
                 identity,
@@ -3929,7 +3967,7 @@ mod tests {
                 "Genus".to_string(),
                 100,
                 rank,
-                (reads, reads / 100.0),
+                (reads, 1.0, reads / 100.0),
                 coverage,
                 (1, Arc::from(genome)),
                 (0.99, 0.995),
@@ -3945,7 +3983,7 @@ mod tests {
         };
         block.count(genus_row.clone());
         let merged = block.taxon.as_ref().unwrap();
-        assert_eq!(merged.equivalent_mapcount, 100.0);
+        assert_eq!(merged.reads, 100.0);
         assert!((merged.depth - 1.0).abs() < 1e-12);
         // The unit's coverage, genome and identity stay.
         assert_eq!(merged.breadth, 0.8);
@@ -3959,7 +3997,7 @@ mod tests {
             unit: true,
         };
         block.count(genus_row);
-        assert_eq!(block.taxon.as_ref().unwrap().equivalent_mapcount, 40.0);
+        assert_eq!(block.taxon.as_ref().unwrap().reads, 40.0);
     }
 
     #[test]
@@ -3969,7 +4007,7 @@ mod tests {
                 format!("Taxon {taxid}"),
                 taxid,
                 rank,
-                (reads, reads / 100.0),
+                (reads, 1.0, reads / 100.0),
                 &EvidenceCoverage::default(),
                 (taxid, Arc::from(format!("GCF_{taxid}"))),
                 (f64::NAN, f64::NAN),
@@ -4009,12 +4047,7 @@ mod tests {
             .iter()
             .map(|b| {
                 let taxon = b.taxon.as_ref().unwrap();
-                (
-                    b.taxid,
-                    b.unit,
-                    taxon.rank.clone(),
-                    taxon.equivalent_mapcount,
-                )
+                (b.taxid, b.unit, taxon.rank.clone(), taxon.reads)
             })
             .collect::<Vec<_>>();
         assert_eq!(

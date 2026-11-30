@@ -493,14 +493,10 @@ pub(crate) fn record_genome_sampling_scale(
     Ok(())
 }
 
-pub(crate) fn equivalent_read_count_passes_minimum(
-    equivalent_read_count: f64,
-    minimum: Option<usize>,
-) -> bool {
+/// `--min-reads`: whether a taxon's reads (profile column 4) reach `minimum`.
+pub(crate) fn read_count_passes_minimum(read_count: f64, minimum: Option<usize>) -> bool {
     match minimum {
-        Some(minimum) => {
-            equivalent_read_count.is_finite() && equivalent_read_count >= minimum as f64
-        }
+        Some(minimum) => read_count.is_finite() && read_count >= minimum as f64,
         None => true,
     }
 }
@@ -780,7 +776,7 @@ impl ProfilerConfig {
     }
 
     /// Whether `classify.txt.gz` is written: when requested, for any database
-    /// except a fractional one, whose scaled counts do not match single reads.
+    /// except a fractional one.
     /// Warns when the database has marker-gene references, because the file
     /// then lists only the reads placed on those genes for their species.
     /// `has_scaled_genomes` stands in for the fractional flag when no database
@@ -793,7 +789,7 @@ impl ProfilerConfig {
         if database.map_or(has_scaled_genomes, |database| database.is_fractional) {
             log::warn!(
                 target: "PROFILER",
-                "Cannot write classify.txt.gz for a fractional database because per-read assignments cannot be expanded safely to full-index equivalents."
+                "classify.txt.gz is not written for a fractional database."
             );
             return false;
         }

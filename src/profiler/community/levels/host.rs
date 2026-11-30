@@ -190,7 +190,7 @@ mod tests {
             format!("Taxon {taxid}"),
             taxid,
             rank,
-            (10.0, 1.0),
+            (10.0, 1.0, 1.0),
             &EvidenceCoverage::default(),
             (genome, Arc::from(format!("GCF_{genome}"))),
             (f64::NAN, f64::NAN),

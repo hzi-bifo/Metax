@@ -1,9 +1,10 @@
 //! Share of the input that the final profile does not explain.
 //!
-//! Every profile row explains the fragments in its read-count column, which
-//! for a fractional genome is already scaled to the whole genome. A species
-//! represented by marker genes counts only the fragments on its genes there;
-//! its whole genome offers more placements, by the ratio of the placements of
+//! Every profile row explains its full-index reads: its reads (column 4),
+//! on a fractional database times the full size over the indexed size of its
+//! genome ([`ProfileRow::full_index_reads`]). A species represented by marker
+//! genes counts only the fragments on its genes there; its whole genome
+//! offers more placements, by the ratio of the placements of
 //! a sequence of its declared genome size to those its genes offer. Those
 //! placements count a fragment on every gene it lies on, so the ratio is
 //! multiplied by the gene hits per fragment, which exceed 1 where the two
@@ -193,8 +194,8 @@ pub(crate) fn unexplained_share(
     let mut missing: Option<u32> = None;
     for row in rows {
         match scales.get(&row.taxid) {
-            None => explained += row.equivalent_mapcount,
-            Some(Some(scale)) => explained += row.equivalent_mapcount * scale,
+            None => explained += row.full_index_reads,
+            Some(Some(scale)) => explained += row.full_index_reads * scale,
             Some(None) => missing = Some(missing.map_or(row.taxid, |taxid| taxid.min(row.taxid))),
         }
     }
@@ -221,7 +222,8 @@ mod tests {
             taxname: taxid.to_string(),
             taxid,
             rank: "species".to_string(),
-            equivalent_mapcount: fragments,
+            reads: fragments,
+            full_index_reads: fragments,
             depth: 0.0,
             abundance: 0.0,
             breadth: 0.0,
@@ -254,6 +256,20 @@ mod tests {
             unexplained_share(&[row(1, 1_200.0)], &scales, 1_000),
             Ok(0.0)
         );
+    }
+
+    #[test]
+    fn rows_of_every_database_kind_explain_their_full_index_reads() {
+        // A fractional genome indexed at an eighth: 10 reads stand for 80; a marker species with scale 5: 3 reads
+        // for 15; a genome indexed whole: 5 reads. Column 4 keeps the reads themselves.
+        let mut fractional = row(1, 10.0);
+        fractional.full_index_reads = 80.0;
+        let rows = [fractional, row(2, 3.0), row(3, 5.0)];
+        let scales = MarkerScales::from([(2, Some(5.0))]);
+        // 80 + 15 + 5 of 200 input reads explained.
+        let share = unexplained_share(&rows, &scales, 200).unwrap();
+        assert!((share - 0.5).abs() < 1e-12);
+        assert_eq!(rows[0].reads, 10.0);
     }
 
     #[test]
