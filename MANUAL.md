@@ -657,7 +657,7 @@ A proper pair on one taxon does not end the search. Seeding can place a second t
 
 1. **Candidates.** Each read gets its candidate units, with their errors (§7.3).
 2. **First EM.** An EM over all candidates shares the reads. A read *resolves* to a unit when its posterior there is at least `0.9`, and then adds to the coverage of each genome of that unit it aligns to.
-3. **Species tests.** A unit is kept when one of its genomes passes the tests of §7.5.
+3. **Species tests.** A unit is kept when one of its genomes passes the tests of §7.5, or covers it evenly on a few reads nearly all of which it wins.
 4. **Second judgment.** Removed units are judged again and some kept units are checked on their own reads (§7.7).
 5. **Even coverage.** A removed species that covers its genome evenly but too thinly for the amount test can be kept (§7.7).
 6. **Second EM.** It shares the reads among the kept units.
@@ -737,6 +737,8 @@ A unit is kept when one of its genomes passes all of:
 | Marker genes | a marker genome hits at least this many genes | `3` |
 
 `--min-oebr`, `--min-coebr` and `--min-marker-genes` set the bounds. A marker genome none of whose genes can hold a read of the sample's length is measured as one sequence, without the marker-gene test. The OEBR bound allows for amplified libraries, such as those made with PCR-based kits, which cover a genome unevenly base by base while their chunks stay evenly covered.
+
+**Few reads.** In this first judgment, a genome that passes every test but the amount test still keeps its unit when the unit wins at least `0.9` of the reads whose read group in the first EM lists it and the genome holds at least `5` reads, a depth of at least `0.001` and a COEBR of at least `0.85` (every read type). A species at low abundance has too few reads for the cutoff but wins nearly all of them, while reads that a relative in the database explains as well are shared with it. The two floors keep a few stray reads from naming a species, also on a large genome; the stricter COEBR bound catches the reads a relative's genome takes from an absent species, which fall where the two genomes share sequence. A unit judged again (§7.7) is not kept this way, as it counts the reads it takes as won. The rule is off on a fractional database and for a genome measured by its marker genes. The decisions table reports such a species as `kept on few reads`.
 
 A kept species is reported on its best-fit genome (§7.9). Its coverage columns describe that genome.
 
@@ -856,6 +858,10 @@ The estimate is taken over the rows of the profile, after every filter; a specie
 | --- | --- |
 | posterior at which a read resolves to a unit | `0.9` |
 | lowest won share of a kept unit | `0.3` |
+| lowest won share of a unit kept on few reads | `0.9` |
+| fewest reads of a genome that keeps its unit on few reads | `5` |
+| lowest depth of a genome that keeps its unit on few reads | `0.001` |
+| lowest COEBR of a genome that keeps its unit on few reads | `0.85` |
 | upper bound of OEBR and COEBR | `1.5` |
 | lower OEBR bound of a species | `0.6` |
 | lower OEBR bound of a genome row | `0.7` |

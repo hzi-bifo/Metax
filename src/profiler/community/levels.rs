@@ -13,7 +13,12 @@
 //!    aligns to.
 //! 2. **Species tests.** A unit is kept when one of its genomes shows enough
 //!    evenly spread coverage and the unit wins enough of the fragments whose
-//!    read group in the first EM lists it.
+//!    read group in the first EM lists it. In this first judgment, a genome
+//!    covered evenly but by too few fragments for the amount test keeps its
+//!    unit when the unit wins nearly all of them ([`FEW_FRAGMENTS_WON_SHARE`])
+//!    and their chunks pass a stricter evenness bound
+//!    ([`FEW_FRAGMENTS_MIN_COEBR`]); not on a fractional database or a genome
+//!    measured by its marker genes.
 //! 3. **Looks.** Removed units are judged again, strongest first, against the
 //!    units kept so far, so that a removed sister no longer splits the
 //!    fragments it ties on ([`second_look`]); named units are judged before
@@ -119,6 +124,27 @@ const RESOLVE_POSTERIOR: f64 = 0.9;
 /// few of them, while a present species wins most of its reads even when its
 /// strain differs from every genome of it in the database.
 const MIN_WON_SHARE: f64 = 0.3;
+/// A genome that passes every coverage test but the amount test still keeps
+/// its unit when the unit wins at least this share of the fragments whose read
+/// group in the first EM lists it, and the genome holds at least
+/// [`FEW_FRAGMENTS_MIN_COUNT`] fragments at a depth of at least
+/// [`FEW_FRAGMENTS_MIN_DEPTH`], their chunks spread at least as evenly as
+/// [`FEW_FRAGMENTS_MIN_COEBR`] requires. A species present at low abundance has
+/// too few fragments to reach the chunk-breadth cutoff but wins nearly all of
+/// them, while fragments that a relative in the database explains as well are
+/// shared with it; the two floors keep a few stray fragments from naming a
+/// species, also on a large genome.
+const FEW_FRAGMENTS_WON_SHARE: f64 = 0.9;
+/// Fewest fragments on a genome that keeps its unit on few fragments.
+const FEW_FRAGMENTS_MIN_COUNT: usize = 5;
+/// Lowest depth of a genome that keeps its unit on few fragments.
+const FEW_FRAGMENTS_MIN_DEPTH: f64 = 0.001;
+/// Lower bound of the chunk-level breadth ratio (COEBR) of a genome that keeps
+/// its unit on few fragments, for every read type and stricter than the
+/// coverage tests' bound: the fragments a relative's genome takes from an
+/// absent species fall where the two genomes share sequence, and on few
+/// fragments this shows only as a slightly uneven spread of their chunks.
+const FEW_FRAGMENTS_MIN_COEBR: f64 = 0.85;
 /// Lower bound of a species' base-level breadth ratio (OEBR), below its
 /// chunk-level one: amplified libraries cover a genome unevenly base by base
 /// while its chunks stay evenly covered, which the chunk-level ratio (COEBR)
@@ -458,6 +484,9 @@ struct SpeciesJudgment {
     /// Kept units labelled above species removed as the kept named units of
     /// their taxon explain their reads, with those units.
     named_first: HashMap<u32, Vec<u32>>,
+    /// Kept on few fragments below the amount cutoff, by the species tests
+    /// alone ([`FEW_FRAGMENTS_WON_SHARE`]).
+    on_few_fragments: HashSet<u32>,
     first_iterations: usize,
 }
 
@@ -471,6 +500,7 @@ impl SpeciesJudgment {
             prophage: &self.removed_viruses,
             named_first: &self.named_first,
             even_coverage: even,
+            few_fragments: &self.on_few_fragments,
         }
     }
 
@@ -604,11 +634,12 @@ impl Run<'_> {
             ),
             markers: data.marker_model.clone(),
             min_marker_genes: cfg.min_marker_genes,
+            few_fragments: !data.fractional,
         };
         genomes.par_iter_mut().for_each(|(&id, genome)| {
             let won = counts.won.get(&genome.taxid).copied().unwrap_or(0);
             let candidates = counts.candidates.get(&genome.taxid).copied().unwrap_or(0);
-            tests.judge(id, genome, won, candidates);
+            tests.judge_first(id, genome, won, candidates);
         });
         let labels = self.labels;
         let ancestors = |taxid: u32| self.names.lineages.ancestors(taxid);
@@ -674,6 +705,15 @@ impl Run<'_> {
             );
             named_first
         };
+        let on_few_fragments = kept_on_few_fragments(&genomes, &tests, |taxid| {
+            taken.contains_key(&taxid) || rescued.contains_key(&taxid)
+        });
+        log::info!(
+            target: "PROFILER",
+            "{} species kept on few reads below the amount cutoff: they win nearly all reads \
+             that list them.",
+            on_few_fragments.len()
+        );
         let first_iterations = first_em.iterations;
         // Best-fit genome of each kept species: its kept genome where most of
         // its fragments fit best, then the one with most fragments.
@@ -701,6 +741,7 @@ impl Run<'_> {
             rescued,
             removed_viruses,
             named_first,
+            on_few_fragments,
             first_iterations,
         }
     }
@@ -1707,15 +1748,18 @@ struct FragmentCounts {
 }
 
 /// The species tests: enough coverage, evenly spread, and a large enough share
-/// of the fragments listing the species won. A genome represented by marker
-/// genes is measured by the `markers` model, its genes standing for the chunks
-/// of a whole genome, and needs at least `min_marker_genes` genes hit.
+/// of the fragments listing the species won; or, with `few_fragments`, even
+/// coverage on few fragments nearly all of which the species won
+/// ([`FEW_FRAGMENTS_WON_SHARE`]). A genome represented by marker genes is
+/// measured by the `markers` model, its genes standing for the chunks of a
+/// whole genome, and needs at least `min_marker_genes` genes hit.
 struct CoverageTests {
     multiple_tests: usize,
     chunk_cutoff: f64,
     ratio_bounds: (f64, f64),
     markers: Option<Arc<MarkerModel>>,
     min_marker_genes: usize,
+    few_fragments: bool,
 }
 
 impl CoverageTests {
@@ -1744,6 +1788,47 @@ impl CoverageTests {
         let coverage = self.measure(assembly_id, &mut genome.assembly);
         genome.kept = self.covers(&coverage) && wins_enough(won, candidates);
         genome.coverage = Some(coverage);
+    }
+
+    /// [`Self::judge`] in the first judgment, where a genome also keeps its
+    /// species on few fragments ([`Self::covers_on_few_fragments`]). Not when
+    /// a species is judged again: it then counts the fragments it takes as
+    /// won, so that its won share no longer shows that its fragments are its
+    /// own.
+    fn judge_first(
+        &self,
+        assembly_id: u32,
+        genome: &mut GenomeEvidence,
+        won: u64,
+        candidates: u64,
+    ) {
+        self.judge(assembly_id, genome, won, candidates);
+        genome.kept = genome.kept
+            || genome.coverage.as_ref().is_some_and(|coverage| {
+                self.covers_on_few_fragments(assembly_id, coverage, won, candidates)
+            });
+    }
+
+    /// Whether genome `assembly_id` keeps its species on few fragments
+    /// ([`FEW_FRAGMENTS_WON_SHARE`]), whatever its amount: evenly covered by
+    /// enough of them at enough depth, its chunk-level ratio also within
+    /// [`FEW_FRAGMENTS_MIN_COEBR`], nearly all of the `candidates` fragments
+    /// listing the species `won`. Only with `few_fragments`, and not on a
+    /// genome measured by its marker genes.
+    fn covers_on_few_fragments(
+        &self,
+        assembly_id: u32,
+        coverage: &EvidenceCoverage,
+        won: u64,
+        candidates: u64,
+    ) -> bool {
+        self.few_fragments
+            && self.model_of(assembly_id) == higher::Model::Genome
+            && coverage.count >= FEW_FRAGMENTS_MIN_COUNT
+            && coverage.depth >= FEW_FRAGMENTS_MIN_DEPTH
+            && won as f64 >= FEW_FRAGMENTS_WON_SHARE * candidates.max(1) as f64
+            && self.evenness_ok(coverage)
+            && coverage.coebr >= FEW_FRAGMENTS_MIN_COEBR
     }
 
     /// Whether a genome's coverage is enough and evenly spread.
@@ -1859,6 +1944,25 @@ fn kept_species(genomes: &HashMap<u32, GenomeEvidence>) -> HashSet<u32> {
         .values()
         .filter(|g| g.kept)
         .map(|g| g.taxid)
+        .collect()
+}
+
+/// The kept species none of whose kept genomes passes the amount test of
+/// `tests`, and that no look kept (`by_look`): those the species tests kept on
+/// few fragments.
+fn kept_on_few_fragments(
+    genomes: &HashMap<u32, GenomeEvidence>,
+    tests: &CoverageTests,
+    by_look: impl Fn(u32) -> bool,
+) -> HashSet<u32> {
+    let kept = genomes.values().filter(|g| g.kept);
+    let by_amount: HashSet<u32> = kept
+        .clone()
+        .filter(|g| g.coverage.as_ref().is_some_and(|c| tests.amount_ok(c)))
+        .map(|g| g.taxid)
+        .collect();
+    kept.map(|g| g.taxid)
+        .filter(|taxid| !by_amount.contains(taxid) && !by_look(*taxid))
         .collect()
 }
 
@@ -3664,6 +3768,7 @@ mod tests {
             ratio_bounds: (0.5, 0.5),
             markers: None,
             min_marker_genes: 3,
+            few_fragments: false,
         };
         let genome = |taxid, intervals: Vec<PresenceInterval>| GenomeEvidence {
             taxid,
@@ -3766,6 +3871,7 @@ mod tests {
             ratio_bounds: (0.5, 0.5),
             markers: None,
             min_marker_genes: 3,
+            few_fragments: false,
         };
         let measured = |fixed_chunk| EvidenceCoverage {
             fixed_chunk,
@@ -3875,6 +3981,7 @@ mod tests {
             ratio_bounds: (0.5, 0.5),
             markers: None,
             min_marker_genes: 0,
+            few_fragments: false,
         };
         let genome = |taxid, intervals: Vec<PresenceInterval>| GenomeEvidence {
             taxid,
@@ -4113,6 +4220,7 @@ mod tests {
             ratio_bounds: (0.0, 0.0),
             markers: Some(Arc::new(model)),
             min_marker_genes: 3,
+            few_fragments: false,
         };
         let assembly = |genes: &[u32]| {
             let mut assembly = PresenceAssembly {
@@ -4315,5 +4423,117 @@ mod tests {
         assert!((credited.bases[&2] - 75.0).abs() < 1e-9);
         assert!(!credited.reads.contains_key(&4));
         assert_eq!(credited.count, 1);
+    }
+
+    /// A genome of 1 Mb with `reads` reads of 150 bases spread along it, each
+    /// with its fixed chunk (1,000 bases on either side) and flexible chunk
+    /// (1,000 bases on either side of its midpoint).
+    fn sparse_genome(reads: u32) -> GenomeEvidence {
+        let mut assembly = PresenceAssembly {
+            asm_len: 1_000_000.0,
+            ..PresenceAssembly::default()
+        };
+        for read in 0..reads {
+            let start = 10_000 + read * 100_000;
+            let middle = start + 75;
+            assembly.count += 1;
+            assembly.add_interval(PresenceInterval {
+                reference_id: 0,
+                span: (start, start + 150),
+                mate_span: (0, 0),
+                fixed_chunk: (start - 1_000, start + 1_150),
+                flex_chunk: (middle - 1_000, middle + 1_000),
+            });
+        }
+        GenomeEvidence {
+            taxid: 1,
+            assembly,
+            coverage: None,
+            kept: false,
+        }
+    }
+
+    fn few_fragment_tests(few_fragments: bool) -> CoverageTests {
+        CoverageTests {
+            multiple_tests: 1,
+            chunk_cutoff: 0.5,
+            ratio_bounds: (0.6, 0.75),
+            markers: None,
+            min_marker_genes: 0,
+            few_fragments,
+        }
+    }
+
+    #[test]
+    fn a_species_below_the_amount_cutoff_is_kept_on_few_fragments_it_wins_nearly_all_of() {
+        let tests = few_fragment_tests(true);
+        let judged = |reads: u32, won: u64, tests: &CoverageTests| {
+            let mut genome = sparse_genome(reads);
+            tests.judge_first(0, &mut genome, won, 10);
+            genome
+        };
+        // Seven reads: depth 0.00105, fixed chunk breadth 0.015, evenly spread.
+        let seven = judged(7, 9, &tests);
+        let coverage = seven.coverage.unwrap();
+        assert!(!tests.amount_ok(&coverage));
+        assert!(tests.evenness_ok(&coverage));
+        assert!(seven.kept);
+        // Won share 0.8: below the share needed on few fragments.
+        assert!(!judged(7, 8, &tests).kept);
+        // Six reads: depth 0.0009.
+        assert!(!judged(6, 10, &tests).kept);
+        // Not where the rule is off, nor when the species is judged again.
+        assert!(!judged(7, 10, &few_fragment_tests(false)).kept);
+        let mut again = sparse_genome(7);
+        tests.judge(0, &mut again, 10, 10);
+        assert!(!again.kept);
+    }
+
+    #[test]
+    fn few_fragments_need_enough_of_them_and_even_coverage() {
+        let tests = few_fragment_tests(true);
+        let coverage = |count, coebr| EvidenceCoverage {
+            count,
+            depth: 0.01,
+            fixed_chunk: 0.1,
+            oebr: 1.0,
+            coebr,
+            ..EvidenceCoverage::default()
+        };
+        assert!(tests.covers_on_few_fragments(0, &coverage(5, 1.0), 10, 10));
+        assert!(tests.covers_on_few_fragments(0, &coverage(5, 0.85), 10, 10));
+        assert!(!tests.covers_on_few_fragments(0, &coverage(4, 1.0), 10, 10));
+        assert!(!tests.covers_on_few_fragments(0, &coverage(5, 0.5), 10, 10));
+        assert!(!tests.covers_on_few_fragments(0, &coverage(5, 1.0), 0, 0));
+        // Even enough for the coverage tests, not for a unit kept on few
+        // fragments.
+        assert!(tests.evenness_ok(&coverage(5, 0.8)));
+        assert!(!tests.covers_on_few_fragments(0, &coverage(5, 0.8), 10, 10));
+    }
+
+    #[test]
+    fn species_kept_on_few_fragments_are_those_no_kept_genome_or_look_keeps_by_amount() {
+        let tests = few_fragment_tests(true);
+        let genome = |taxid, fixed_chunk, kept| GenomeEvidence {
+            taxid,
+            assembly: PresenceAssembly::default(),
+            coverage: Some(EvidenceCoverage {
+                fixed_chunk,
+                ..EvidenceCoverage::default()
+            }),
+            kept,
+        };
+        // Species 1 passes the amount test, 2 does not, 3 was kept by a look,
+        // 4 has one genome of each kind, 5 is not kept.
+        let genomes = HashMap::from([
+            (10, genome(1, 0.9, true)),
+            (20, genome(2, 0.1, true)),
+            (30, genome(3, 0.1, true)),
+            (40, genome(4, 0.9, true)),
+            (41, genome(4, 0.1, true)),
+            (50, genome(5, 0.1, false)),
+        ]);
+        let few = kept_on_few_fragments(&genomes, &tests, |taxid| taxid == 3);
+        assert_eq!(few, HashSet::from([2]));
     }
 }

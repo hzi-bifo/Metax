@@ -1175,9 +1175,10 @@ mod tests {
 
     #[test]
     fn reads_not_placed_at_a_species_go_above_species_only_on_a_full_database() {
-        // Genus 100 (family 40) holds species 1001 and 1002, each with 125 reads spread along its 1 Mb genome. Both
-        // fail the amount test, so their 250 reads, unique to genus 100, make a genus row on a full database and no
-        // row on a fractional database.
+        // Genus 100 (family 40) holds species 1001 and 1002, each with 125 reads, two at each of 63 places along
+        // its 1 Mb genome. Both fail the amount test and, with a chunk ratio of about 0.57, the evenness test, so
+        // their 250 reads, unique to genus 100, make a genus row on a full database and no row on a fractional
+        // database.
         let directory = tempfile::tempdir().unwrap();
         let node = |parent: u32, rank: &str| (parent, rank.to_string());
         let taxonomy = || {
@@ -1221,7 +1222,7 @@ mod tests {
                 read_alignments: (0..250u32)
                     .map(|i| ReadBundle {
                         read_name: Box::from(format!("read{i}")),
-                        alignments: vec![alignment(1001 + i % 2, i % 2, (i / 2) * 7_900)],
+                        alignments: vec![alignment(1001 + i % 2, i % 2, (i / 4) * 15_800)],
                     })
                     .collect(),
                 min_chunk_breadth: 0.9,

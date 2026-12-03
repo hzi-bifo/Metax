@@ -157,6 +157,9 @@ impl GenomeLevel {
             // Marker genomes are never reported on their own.
             markers: None,
             min_marker_genes: 0,
+            // A genome row needs the amount test; the species tests alone
+            // keep a species on few reads.
+            few_fragments: false,
         }
     }
 }
