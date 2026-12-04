@@ -112,8 +112,8 @@ The [manual](MANUAL.md#6-output-files) explains every column.
 4. **A species is not in `profile.txt`. Why?**
    Run with `--save-decisions`: `<prefix>.decisions.tsv` lists every judged taxon with the tests it passed or failed.
 
-5. **Can a species with few reads be reported?**
-   Yes, when its reads cover its genome evenly and nearly all reads that list it are its own; `decisions.tsv` then shows `kept on few reads` ([manual §7.5](MANUAL.md#75-species-tests)).
+5. **Can a species at low abundance be reported?**
+   Yes, also with too few reads for the amount test, when its reads cover its genome evenly and nearly all reads that list it are its own; `decisions.tsv` then shows `kept at low abundance` ([manual §7.5](MANUAL.md#75-species-tests)).
 
 ## Acknowledgement
 

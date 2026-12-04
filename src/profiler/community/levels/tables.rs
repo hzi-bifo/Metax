@@ -275,8 +275,8 @@ pub(super) fn write_file(
 pub(super) enum SpeciesDecision {
     /// Kept by the first judgment.
     KeptTests,
-    /// Kept by the first judgment on few reads below the amount cutoff.
-    KeptFewFragments,
+    /// Kept by the first judgment at low abundance, below the amount cutoff.
+    KeptAtLowAbundance,
     /// Kept on the second look.
     KeptSecondLook,
     /// Kept on the own-evidence look, on its own reads.
@@ -304,7 +304,7 @@ impl SpeciesDecision {
         matches!(
             self,
             Self::KeptTests
-                | Self::KeptFewFragments
+                | Self::KeptAtLowAbundance
                 | Self::KeptSecondLook
                 | Self::KeptOwnEvidence
                 | Self::KeptEvenCoverage
@@ -319,9 +319,9 @@ impl SpeciesDecision {
     fn reason(self, tests: &str) -> String {
         match self {
             Self::KeptTests => "passed amount, evenness and won share".to_string(),
-            Self::KeptFewFragments => {
-                "kept on few reads: it wins nearly all reads that list it, and they cover its \
-                 genome evenly"
+            Self::KeptAtLowAbundance => {
+                "kept at low abundance: too few reads for the amount test, but it wins nearly \
+                 all reads that list it, and they cover its genome evenly"
                     .to_string()
             }
             Self::KeptSecondLook => {
@@ -364,8 +364,8 @@ pub(super) struct Looks<'a> {
     pub(super) named_first: &'a HashMap<u32, Vec<u32>>,
     /// Kept for even coverage.
     pub(super) even_coverage: &'a [u32],
-    /// Kept by the first judgment on few reads below the amount cutoff.
-    pub(super) few_fragments: &'a HashSet<u32>,
+    /// Kept by the first judgment at low abundance, below the amount cutoff.
+    pub(super) low_abundance: &'a HashSet<u32>,
 }
 
 /// The decision of each species with a measured genome once the looks are
@@ -394,8 +394,8 @@ pub(super) fn judged_species(
             SpeciesDecision::KeptOwnEvidence
         } else if looks.second_look.contains_key(&taxid) {
             SpeciesDecision::KeptSecondLook
-        } else if looks.few_fragments.contains(&taxid) {
-            SpeciesDecision::KeptFewFragments
+        } else if looks.low_abundance.contains(&taxid) {
+            SpeciesDecision::KeptAtLowAbundance
         } else {
             SpeciesDecision::KeptTests
         }
@@ -1275,12 +1275,12 @@ mod tests {
     }
 
     #[test]
-    fn a_species_kept_on_few_reads_has_its_own_outcome() {
+    fn a_species_kept_at_low_abundance_has_its_own_outcome() {
         let genomes = HashMap::from([
             (10, evidence(1, 9, EvidenceCoverage::default())),
             (20, evidence(2, 9, EvidenceCoverage::default())),
         ]);
-        let few = HashSet::from([2]);
+        let low = HashSet::from([2]);
         let outcomes = judged_species(
             &genomes,
             &HashMap::from([(1, 10), (2, 20)]),
@@ -1290,15 +1290,15 @@ mod tests {
                 prophage: &[],
                 named_first: &HashMap::new(),
                 even_coverage: &[],
-                few_fragments: &few,
+                low_abundance: &low,
             },
         );
         assert_eq!(outcomes[&1], SpeciesDecision::KeptTests);
-        assert_eq!(outcomes[&2], SpeciesDecision::KeptFewFragments);
+        assert_eq!(outcomes[&2], SpeciesDecision::KeptAtLowAbundance);
         assert!(outcomes[&2].kept());
         assert_eq!(
             outcomes[&2].reason("failed amount: fixed chunk 0.0150 <= cutoff 0.5000"),
-            "kept on few reads: it wins nearly all reads that list it, and they cover its genome evenly"
+            "kept at low abundance: too few reads for the amount test, but it wins nearly all reads that list it, and they cover its genome evenly"
         );
     }
 
@@ -1357,7 +1357,7 @@ mod tests {
             ratio_bounds: (0.6, 0.75),
             markers: None,
             min_marker_genes: 0,
-            few_fragments: false,
+            low_abundance: false,
         };
         let reported = HashMap::from([(1, 10), (2, 20), (4, 40)]);
         let mut outcomes = judged_species(
@@ -1369,7 +1369,7 @@ mod tests {
                 prophage: &[],
                 named_first: &HashMap::new(),
                 even_coverage: &[],
-                few_fragments: &HashSet::new(),
+                low_abundance: &HashSet::new(),
             },
         );
         outcomes.insert(2, SpeciesDecision::AtGenusTie);
@@ -1556,7 +1556,7 @@ mod tests {
                     ratio_bounds: (0.75, 0.75),
                     markers: None,
                     min_marker_genes: 0,
-                    few_fragments: false,
+                    low_abundance: false,
                 },
                 strain_taxids: &fixture.strain_taxids,
             }),

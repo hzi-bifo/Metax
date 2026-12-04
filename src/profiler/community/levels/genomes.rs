@@ -168,8 +168,8 @@ impl GenomeLevel {
             markers: None,
             min_marker_genes: 0,
             // A genome row needs the amount test; the species tests alone
-            // keep a species on few reads.
-            few_fragments: false,
+            // keep a species at low abundance.
+            low_abundance: false,
         }
     }
 }

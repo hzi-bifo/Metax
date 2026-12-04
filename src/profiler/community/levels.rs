@@ -13,11 +13,11 @@
 //!    aligns to.
 //! 2. **Species tests.** A unit is kept when one of its genomes shows enough
 //!    evenly spread coverage and the unit wins enough of the fragments whose
-//!    read group in the first EM lists it. In this first judgment, a genome
-//!    covered evenly but by too few fragments for the amount test keeps its
-//!    unit when the unit wins nearly all of them ([`FEW_FRAGMENTS_WON_SHARE`])
-//!    and their chunks pass a stricter evenness bound
-//!    ([`FEW_FRAGMENTS_MIN_COEBR`]); not on a fractional database or a genome
+//!    read group in the first EM lists it. In this first judgment, a unit is
+//!    also kept at low abundance: its genome covered evenly but by too few
+//!    fragments for the amount test, the unit winning nearly all of them
+//!    ([`LOW_ABUNDANCE_WON_SHARE`]) and their chunks passing a stricter evenness bound
+//!    ([`LOW_ABUNDANCE_MIN_COEBR`]); not on a fractional database or a genome
 //!    measured by its marker genes.
 //! 3. **Looks.** Removed units are judged again, strongest first, against the
 //!    units kept so far, so that a removed sister no longer splits the
@@ -127,24 +127,24 @@ const MIN_WON_SHARE: f64 = 0.3;
 /// A genome that passes every coverage test but the amount test still keeps
 /// its unit when the unit wins at least this share of the fragments whose read
 /// group in the first EM lists it, and the genome holds at least
-/// [`FEW_FRAGMENTS_MIN_COUNT`] fragments at a depth of at least
-/// [`FEW_FRAGMENTS_MIN_DEPTH`], their chunks spread at least as evenly as
-/// [`FEW_FRAGMENTS_MIN_COEBR`] requires. A species present at low abundance has
+/// [`LOW_ABUNDANCE_MIN_FRAGMENTS`] fragments at a depth of at least
+/// [`LOW_ABUNDANCE_MIN_DEPTH`], their chunks spread at least as evenly as
+/// [`LOW_ABUNDANCE_MIN_COEBR`] requires. A species present at low abundance has
 /// too few fragments to reach the chunk-breadth cutoff but wins nearly all of
 /// them, while fragments that a relative in the database explains as well are
 /// shared with it; the two floors keep a few stray fragments from naming a
 /// species, also on a large genome.
-const FEW_FRAGMENTS_WON_SHARE: f64 = 0.9;
-/// Fewest fragments on a genome that keeps its unit on few fragments.
-const FEW_FRAGMENTS_MIN_COUNT: usize = 5;
-/// Lowest depth of a genome that keeps its unit on few fragments.
-const FEW_FRAGMENTS_MIN_DEPTH: f64 = 0.001;
+const LOW_ABUNDANCE_WON_SHARE: f64 = 0.9;
+/// Fewest fragments on a genome that keeps its unit at low abundance.
+const LOW_ABUNDANCE_MIN_FRAGMENTS: usize = 5;
+/// Lowest depth of a genome that keeps its unit at low abundance.
+const LOW_ABUNDANCE_MIN_DEPTH: f64 = 0.001;
 /// Lower bound of the chunk-level breadth ratio (COEBR) of a genome that keeps
-/// its unit on few fragments, for every read type and stricter than the
+/// its unit at low abundance, for every read type and stricter than the
 /// coverage tests' bound: the fragments a relative's genome takes from an
 /// absent species fall where the two genomes share sequence, and on few
 /// fragments this shows only as a slightly uneven spread of their chunks.
-const FEW_FRAGMENTS_MIN_COEBR: f64 = 0.85;
+const LOW_ABUNDANCE_MIN_COEBR: f64 = 0.85;
 /// Lower bound of a species' base-level breadth ratio (OEBR), below its
 /// chunk-level one: amplified libraries cover a genome unevenly base by base
 /// while its chunks stay evenly covered, which the chunk-level ratio (COEBR)
@@ -490,9 +490,9 @@ struct SpeciesJudgment {
     /// Kept units labelled above species removed as the kept named units of
     /// their taxon explain their reads, with those units.
     named_first: HashMap<u32, Vec<u32>>,
-    /// Kept on few fragments below the amount cutoff, by the species tests
-    /// alone ([`FEW_FRAGMENTS_WON_SHARE`]).
-    on_few_fragments: HashSet<u32>,
+    /// Kept at low abundance, below the amount cutoff, by the species tests
+    /// alone ([`LOW_ABUNDANCE_WON_SHARE`]).
+    at_low_abundance: HashSet<u32>,
     first_iterations: usize,
 }
 
@@ -506,7 +506,7 @@ impl SpeciesJudgment {
             prophage: &self.removed_viruses,
             named_first: &self.named_first,
             even_coverage: even,
-            few_fragments: &self.on_few_fragments,
+            low_abundance: &self.at_low_abundance,
         }
     }
 
@@ -640,7 +640,7 @@ impl Run<'_> {
             ),
             markers: data.marker_model.clone(),
             min_marker_genes: cfg.min_marker_genes,
-            few_fragments: !data.fractional,
+            low_abundance: !data.fractional,
         };
         genomes.par_iter_mut().for_each(|(&id, genome)| {
             let won = counts.won.get(&genome.taxid).copied().unwrap_or(0);
@@ -711,14 +711,14 @@ impl Run<'_> {
             );
             named_first
         };
-        let on_few_fragments = kept_on_few_fragments(&genomes, &tests, |taxid| {
+        let at_low_abundance = kept_at_low_abundance(&genomes, &tests, |taxid| {
             taken.contains_key(&taxid) || rescued.contains_key(&taxid)
         });
         log::info!(
             target: "PROFILER",
-            "{} species kept on few reads below the amount cutoff: they win nearly all reads \
-             that list them.",
-            on_few_fragments.len()
+            "{} species kept at low abundance: too few reads for the amount test, but they \
+             win nearly all reads that list them and cover their genome evenly.",
+            at_low_abundance.len()
         );
         let first_iterations = first_em.iterations;
         // Best-fit genome of each kept species: its kept genome where most of
@@ -747,7 +747,7 @@ impl Run<'_> {
             rescued,
             removed_viruses,
             named_first,
-            on_few_fragments,
+            at_low_abundance,
             first_iterations,
         }
     }
@@ -1763,9 +1763,10 @@ struct FragmentCounts {
 }
 
 /// The species tests: enough coverage, evenly spread, and a large enough share
-/// of the fragments listing the species won; or, with `few_fragments`, even
-/// coverage on few fragments nearly all of which the species won
-/// ([`FEW_FRAGMENTS_WON_SHARE`]). A genome represented by marker genes is
+/// of the fragments listing the species won; or, with `low_abundance`, even
+/// coverage by too few fragments for the amount test, nearly all of which the
+/// species won
+/// ([`LOW_ABUNDANCE_WON_SHARE`]). A genome represented by marker genes is
 /// measured by the `markers` model, its genes standing for the chunks of a
 /// whole genome, and needs at least `min_marker_genes` genes hit.
 struct CoverageTests {
@@ -1774,7 +1775,7 @@ struct CoverageTests {
     ratio_bounds: (f64, f64),
     markers: Option<Arc<MarkerModel>>,
     min_marker_genes: usize,
-    few_fragments: bool,
+    low_abundance: bool,
 }
 
 impl CoverageTests {
@@ -1806,7 +1807,7 @@ impl CoverageTests {
     }
 
     /// [`Self::judge`] in the first judgment, where a genome also keeps its
-    /// species on few fragments ([`Self::covers_on_few_fragments`]). Not when
+    /// species at low abundance ([`Self::covers_at_low_abundance`]). Not when
     /// a species is judged again: it then counts the fragments it takes as
     /// won, so that its won share no longer shows that its fragments are its
     /// own.
@@ -1820,30 +1821,30 @@ impl CoverageTests {
         self.judge(assembly_id, genome, won, candidates);
         genome.kept = genome.kept
             || genome.coverage.as_ref().is_some_and(|coverage| {
-                self.covers_on_few_fragments(assembly_id, coverage, won, candidates)
+                self.covers_at_low_abundance(assembly_id, coverage, won, candidates)
             });
     }
 
-    /// Whether genome `assembly_id` keeps its species on few fragments
-    /// ([`FEW_FRAGMENTS_WON_SHARE`]), whatever its amount: evenly covered by
+    /// Whether genome `assembly_id` keeps its species at low abundance
+    /// ([`LOW_ABUNDANCE_WON_SHARE`]), whatever its amount: evenly covered by
     /// enough of them at enough depth, its chunk-level ratio also within
-    /// [`FEW_FRAGMENTS_MIN_COEBR`], nearly all of the `candidates` fragments
-    /// listing the species `won`. Only with `few_fragments`, and not on a
+    /// [`LOW_ABUNDANCE_MIN_COEBR`], nearly all of the `candidates` fragments
+    /// listing the species `won`. Only with `low_abundance`, and not on a
     /// genome measured by its marker genes.
-    fn covers_on_few_fragments(
+    fn covers_at_low_abundance(
         &self,
         assembly_id: u32,
         coverage: &EvidenceCoverage,
         won: u64,
         candidates: u64,
     ) -> bool {
-        self.few_fragments
+        self.low_abundance
             && self.model_of(assembly_id) == higher::Model::Genome
-            && coverage.count >= FEW_FRAGMENTS_MIN_COUNT
-            && coverage.depth >= FEW_FRAGMENTS_MIN_DEPTH
-            && won as f64 >= FEW_FRAGMENTS_WON_SHARE * candidates.max(1) as f64
+            && coverage.count >= LOW_ABUNDANCE_MIN_FRAGMENTS
+            && coverage.depth >= LOW_ABUNDANCE_MIN_DEPTH
+            && won as f64 >= LOW_ABUNDANCE_WON_SHARE * candidates.max(1) as f64
             && self.evenness_ok(coverage)
-            && coverage.coebr >= FEW_FRAGMENTS_MIN_COEBR
+            && coverage.coebr >= LOW_ABUNDANCE_MIN_COEBR
     }
 
     /// Whether a genome's coverage is enough and evenly spread.
@@ -1963,9 +1964,9 @@ fn kept_species(genomes: &HashMap<u32, GenomeEvidence>) -> HashSet<u32> {
 }
 
 /// The kept species none of whose kept genomes passes the amount test of
-/// `tests`, and that no look kept (`by_look`): those the species tests kept on
-/// few fragments.
-fn kept_on_few_fragments(
+/// `tests`, and that no look kept (`by_look`): those the species tests kept at
+/// low abundance.
+fn kept_at_low_abundance(
     genomes: &HashMap<u32, GenomeEvidence>,
     tests: &CoverageTests,
     by_look: impl Fn(u32) -> bool,
@@ -3784,7 +3785,7 @@ mod tests {
             ratio_bounds: (0.5, 0.5),
             markers: None,
             min_marker_genes: 3,
-            few_fragments: false,
+            low_abundance: false,
         };
         let genome = |taxid, intervals: Vec<PresenceInterval>| GenomeEvidence {
             taxid,
@@ -3887,7 +3888,7 @@ mod tests {
             ratio_bounds: (0.5, 0.5),
             markers: None,
             min_marker_genes: 3,
-            few_fragments: false,
+            low_abundance: false,
         };
         let measured = |fixed_chunk| EvidenceCoverage {
             fixed_chunk,
@@ -3997,7 +3998,7 @@ mod tests {
             ratio_bounds: (0.5, 0.5),
             markers: None,
             min_marker_genes: 0,
-            few_fragments: false,
+            low_abundance: false,
         };
         let genome = |taxid, intervals: Vec<PresenceInterval>| GenomeEvidence {
             taxid,
@@ -4236,7 +4237,7 @@ mod tests {
             ratio_bounds: (0.0, 0.0),
             markers: Some(Arc::new(model)),
             min_marker_genes: 3,
-            few_fragments: false,
+            low_abundance: false,
         };
         let assembly = |genes: &[u32]| {
             let mut assembly = PresenceAssembly {
@@ -4469,20 +4470,21 @@ mod tests {
         }
     }
 
-    fn few_fragment_tests(few_fragments: bool) -> CoverageTests {
+    fn low_abundance_tests(low_abundance: bool) -> CoverageTests {
         CoverageTests {
             multiple_tests: 1,
             chunk_cutoff: 0.5,
             ratio_bounds: (0.6, 0.75),
             markers: None,
             min_marker_genes: 0,
-            few_fragments,
+            low_abundance,
         }
     }
 
     #[test]
-    fn a_species_below_the_amount_cutoff_is_kept_on_few_fragments_it_wins_nearly_all_of() {
-        let tests = few_fragment_tests(true);
+    fn a_species_below_the_amount_cutoff_is_kept_at_low_abundance_when_it_wins_nearly_all_its_fragments(
+    ) {
+        let tests = low_abundance_tests(true);
         let judged = |reads: u32, won: u64, tests: &CoverageTests| {
             let mut genome = sparse_genome(reads);
             tests.judge_first(0, &mut genome, won, 10);
@@ -4494,20 +4496,20 @@ mod tests {
         assert!(!tests.amount_ok(&coverage));
         assert!(tests.evenness_ok(&coverage));
         assert!(seven.kept);
-        // Won share 0.8: below the share needed on few fragments.
+        // Won share 0.8: below the share needed at low abundance.
         assert!(!judged(7, 8, &tests).kept);
         // Six reads: depth 0.0009.
         assert!(!judged(6, 10, &tests).kept);
         // Not where the rule is off, nor when the species is judged again.
-        assert!(!judged(7, 10, &few_fragment_tests(false)).kept);
+        assert!(!judged(7, 10, &low_abundance_tests(false)).kept);
         let mut again = sparse_genome(7);
         tests.judge(0, &mut again, 10, 10);
         assert!(!again.kept);
     }
 
     #[test]
-    fn few_fragments_need_enough_of_them_and_even_coverage() {
-        let tests = few_fragment_tests(true);
+    fn low_abundance_needs_enough_fragments_and_even_coverage() {
+        let tests = low_abundance_tests(true);
         let coverage = |count, coebr| EvidenceCoverage {
             count,
             depth: 0.01,
@@ -4516,20 +4518,20 @@ mod tests {
             coebr,
             ..EvidenceCoverage::default()
         };
-        assert!(tests.covers_on_few_fragments(0, &coverage(5, 1.0), 10, 10));
-        assert!(tests.covers_on_few_fragments(0, &coverage(5, 0.85), 10, 10));
-        assert!(!tests.covers_on_few_fragments(0, &coverage(4, 1.0), 10, 10));
-        assert!(!tests.covers_on_few_fragments(0, &coverage(5, 0.5), 10, 10));
-        assert!(!tests.covers_on_few_fragments(0, &coverage(5, 1.0), 0, 0));
-        // Even enough for the coverage tests, not for a unit kept on few
-        // fragments.
+        assert!(tests.covers_at_low_abundance(0, &coverage(5, 1.0), 10, 10));
+        assert!(tests.covers_at_low_abundance(0, &coverage(5, 0.85), 10, 10));
+        assert!(!tests.covers_at_low_abundance(0, &coverage(4, 1.0), 10, 10));
+        assert!(!tests.covers_at_low_abundance(0, &coverage(5, 0.5), 10, 10));
+        assert!(!tests.covers_at_low_abundance(0, &coverage(5, 1.0), 0, 0));
+        // Even enough for the coverage tests, not for a unit kept at low
+        // abundance.
         assert!(tests.evenness_ok(&coverage(5, 0.8)));
-        assert!(!tests.covers_on_few_fragments(0, &coverage(5, 0.8), 10, 10));
+        assert!(!tests.covers_at_low_abundance(0, &coverage(5, 0.8), 10, 10));
     }
 
     #[test]
-    fn species_kept_on_few_fragments_are_those_no_kept_genome_or_look_keeps_by_amount() {
-        let tests = few_fragment_tests(true);
+    fn species_kept_at_low_abundance_are_those_no_kept_genome_or_look_keeps_by_amount() {
+        let tests = low_abundance_tests(true);
         let genome = |taxid, fixed_chunk, kept| GenomeEvidence {
             taxid,
             assembly: PresenceAssembly::default(),
@@ -4549,7 +4551,7 @@ mod tests {
             (41, genome(4, 0.1, true)),
             (50, genome(5, 0.1, false)),
         ]);
-        let few = kept_on_few_fragments(&genomes, &tests, |taxid| taxid == 3);
-        assert_eq!(few, HashSet::from([2]));
+        let low = kept_at_low_abundance(&genomes, &tests, |taxid| taxid == 3);
+        assert_eq!(low, HashSet::from([2]));
     }
 }

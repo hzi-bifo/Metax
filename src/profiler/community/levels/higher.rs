@@ -1602,7 +1602,7 @@ mod tests {
                 ratio_bounds: (0.6, 0.75),
                 min_marker_genes: if self.markers.is_some() { 3 } else { 0 },
                 markers: self.markers,
-                few_fragments: false,
+                low_abundance: false,
             };
             let layout = if tests.markers.is_some() {
                 GenomeLayout::new(std::iter::once((0, 1)).chain((1..=40).map(|_| (60, 1_000))))
