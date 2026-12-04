@@ -44,6 +44,9 @@ const STRAIN_MARGIN: f64 = 0.005;
 /// so a relative's estimate reads high; for a genome in the sample it stays
 /// within this of 1.
 const GENOME_ROW_ANI: f64 = 0.999;
+/// Fewest fragments a species' mean identity is taken over for it to set the
+/// reference identity ([`GenomeResult::reference_identity`]).
+const REFERENCE_FRAGMENTS: f64 = 1000.0;
 
 /// One fragment of a species: its read, mapped bases for depth, the
 /// species' share of it in the species-level EM, and per genome of the
@@ -107,6 +110,13 @@ pub(super) struct GenomeResult {
     /// species: the fragment-weighted median of their mean identity to their
     /// best-fit genome (`SpeciesGenomes::mean_identity`).
     pub(super) baseline_identity: f64,
+    /// Identity of reads to their own genome, which a species' estimated ANI
+    /// is measured from: the larger of one minus the sample's error rate and
+    /// the highest mean identity of a species measured on at least
+    /// [`REFERENCE_FRAGMENTS`] fragments. The first falls short when reads of
+    /// strains rank among the best-matching ones, the second when no species
+    /// of the sample has its own genome in the database.
+    pub(super) reference_identity: f64,
     /// The same median over the fragments that match the best-fit genome at
     /// strain-level identity: the baseline of genome rows, whose fragments are
     /// all such matches.
@@ -216,6 +226,11 @@ pub(super) fn resolve(
             .map(|(_, &value)| value),
     )
     .unwrap_or(1.0 - level.error_rate);
+    let reference_identity = identity
+        .iter()
+        .filter(|(taxid, m)| !labels.contains_key(taxid) && m.1 >= REFERENCE_FRAGMENTS)
+        .map(|(_, m)| m.0)
+        .fold(1.0 - level.error_rate, f64::max);
     let strain_identity = baseline_identity - STRAIN_MARGIN;
     let strain = StrainIdentity {
         identity: strain_identity,
@@ -255,6 +270,7 @@ pub(super) fn resolve(
     GenomeResult {
         species,
         baseline_identity,
+        reference_identity,
         strain_baseline_identity: strain.baseline,
         diagnostics,
     }
@@ -590,7 +606,7 @@ fn genomes_within_ani(
         let failing = kept
             .keys()
             .filter(|assembly| {
-                let ani = estimated_ani(strain.baseline, mean_identity(assembly));
+                let ani = estimated_ani(strain.baseline, mean_identity(assembly), 1.0);
                 ani.is_nan() || ani < GENOME_ROW_ANI
             })
             .copied()
@@ -778,6 +794,29 @@ mod tests {
         // Fragments whose best species is species 1 and that align to the best-fit genome: the six exact ones.
         assert!((species.mean_identity - 1.0).abs() < 1e-9);
         assert!(species.strains.is_empty());
+    }
+
+    #[test]
+    fn reference_identity_is_the_best_well_measured_species_or_one_less_the_error_rate() {
+        // Species 1 matches at 0.999 on 1,000 fragments, species 2 at 1 on 10 and species 3 at 0.99 on 1,000.
+        let reads = |n: usize, taxid: u32, identity: f32| {
+            (0..n).map(move |_| vec![row(taxid, taxid * 10, identity)])
+        };
+        let reference = |with_species_1: bool| {
+            let mut all = reads(10, 2, 1.0)
+                .chain(reads(1000, 3, 0.99))
+                .collect::<Vec<_>>();
+            if with_species_1 {
+                all.extend(reads(1000, 1, 0.999));
+            }
+            let data = data(all);
+            let (fragments, species_of) = fragments(&data);
+            resolve(&data, &fragments, &species_of, &HashMap::new(), &level()).reference_identity
+        };
+        // Species 2 has too few fragments to count.
+        assert!((reference(true) - 0.999).abs() < 1e-5);
+        // Species 3 is below one less the error rate of 0.003.
+        assert!((reference(false) - 0.997).abs() < 1e-9);
     }
 
     #[test]

@@ -550,7 +550,7 @@ Columns, with `NA` where a value does not apply. Numbers have five decimals, and
 | 14 | `evidence_depth` | depth of the coverage evidence on the row's genome, before abundance estimation |
 | 15 | `best_fit_genome` | accession of the genome that columns 7 to 14 describe |
 | 16 | `mean_identity` | mean identity of the taxon's reads to its best-fit genome (§7.9 says which reads count) |
-| 17 | `estimated_ani` | estimated average nucleotide identity of the sample's strain to that genome, at most 1: the mean identity relative to the sample's baseline identity |
+| 17 | `estimated_ani` | estimated average nucleotide identity of the sample's strain to that genome, at most 1 (§7.9) |
 
 Every profile has these 17 columns, whatever the reads, the database and the options; only `--host` adds columns. The options and the database change the rows instead: `--strain` adds genome rows of rank `strain` (§7.9), `--estimate-unclassified` adds two fields to the first line, and on a marker-gene or fractional database columns 4, 10 and 11 count as stated above.
 
@@ -811,7 +811,7 @@ A row's depth is that of its evidence genome; for a genus row, that genome comes
 
 ### 7.9 Genome level (`--strain`)
 
-The reads the second EM gives to a species are shared among its genomes by the same EM, with a tie margin of `0.1 %` of the longest placement for long reads. The genome with the largest share is the species' best-fit genome. If that genome was not measured, the species is reported on its best-fit genome of the species level: columns 7 to 15 then describe that genome and columns 16 and 17 the genome EM's. The mean identity is taken over the reads whose best species match, within the tie margin, is this species, at any identity the mapper reports, and that align to the genome. Relative to the sample's baseline (the median over the species, weighted by reads), it gives `estimated_ani`.
+The reads the second EM gives to a species are shared among its genomes by the same EM, with a tie margin of `0.1 %` of the longest placement for long reads. The genome with the largest share is the species' best-fit genome. If that genome was not measured, the species is reported on its best-fit genome of the species level: columns 7 to 15 then describe that genome and columns 16 and 17 the genome EM's. The mean identity is taken over the reads whose best species match, within the tie margin, is this species, at any identity the mapper reports, and that align to the genome. The species' `estimated_ani` is `1 − 1.6 × (R − mean identity)`, at most 1, where `R`, the identity of reads on their own genome, is the larger of one minus the sample's error rate (§7.3) and the highest mean identity of a species with at least 1,000 such reads. Reads from the most divergent regions of the genome do not map or match another species better, so the reads show only part of the strain's divergence; the factor `1.6` allows for the rest. A species whose own genome is in the database reads close to 1, not always exactly 1. A genome row's `estimated_ani` is its reads' mean identity relative to the median over strain-level reads (below).
 
 With `--strain`, the mapper keeps at least 50 mappings per read or mate, so that the genomes of a species can be compared, and a genome gets a row of rank `strain` when:
 

@@ -168,6 +168,11 @@ const GENOME_MIN_COEBR_SHORT_READS: f64 = 0.75;
 const GENOME_MIN_COEBR_LONG_READS: f64 = 0.70;
 /// Fewest species with best placements for an identity baseline to be taken.
 const MIN_JUDGED_SPECIES: usize = 3;
+/// A species' estimated ANI takes this many times the shortfall of its reads'
+/// mean identity from the reference identity: reads from the most divergent
+/// regions of the genome do not map or match another species better, so the
+/// reads that count show only part of the strain's divergence.
+const DIVERGENCE_SCALE: f64 = 1.6;
 /// Share of the read groups' weight that may still change when the EM stops.
 const EM_TOLERANCE: f64 = 1e-7;
 
@@ -333,9 +338,10 @@ fn profile_levels(profiler: &Profiler, data: MappingData) -> Result<()> {
     log::info!(
         target: "PROFILER",
         "Baseline identity {:.5} (median identity of the species to their best-fit genome); \
-         {:.5} over strain-level matches.",
+         {:.5} over strain-level matches; reference identity {:.5} (reads on their own genome).",
         genome_result.baseline_identity,
-        genome_result.strain_baseline_identity
+        genome_result.strain_baseline_identity,
+        genome_result.reference_identity
     );
     let reported = species.reported(&genome_result.species);
     let amounts = run.amounts(&species, &kept, &genome_result, &reported, &to_credit);
@@ -1092,7 +1098,11 @@ impl Run<'_> {
             let identity = found.map_or((f64::NAN, f64::NAN), |g| {
                 (
                     g.mean_identity,
-                    estimated_ani(genome_result.baseline_identity, g.mean_identity),
+                    estimated_ani(
+                        genome_result.reference_identity,
+                        g.mean_identity,
+                        DIVERGENCE_SCALE,
+                    ),
                 )
             });
             let rank = unit_rank(labels.get(&taxid).copied());
@@ -1147,8 +1157,11 @@ impl Run<'_> {
             });
             let mut strains = Vec::new();
             for strain in strain_genomes {
-                let strain_ani =
-                    estimated_ani(genome_result.strain_baseline_identity, strain.mean_identity);
+                let strain_ani = estimated_ani(
+                    genome_result.strain_baseline_identity,
+                    strain.mean_identity,
+                    1.0,
+                );
                 let (name, strain_taxid) = strain_label(
                     names,
                     data.strain_taxids[strain.assembly_id as usize],
@@ -1438,11 +1451,13 @@ fn unit_rank(label: Option<ProfileRank>) -> &'static str {
     label.map_or("species", ProfileRank::as_str)
 }
 
-/// Estimated ANI of the sample's strain to a genome: its fragments' mean
-/// `identity` to the genome relative to the sample's `baseline` identity, at
-/// most 1; unknown (NaN) when the identity is.
-fn estimated_ani(baseline: f64, identity: f64) -> f64 {
-    let ani = 1.0 - (baseline - identity);
+/// Estimated ANI of the sample's strain to a genome: 1 less `scale` times the
+/// shortfall of its fragments' mean `identity` to the genome from the
+/// `reference` identity, at most 1; unknown (NaN) when the identity is. Genome
+/// rows take the shortfall as it is (`scale` 1): their fragments all match at
+/// strain-level identity.
+fn estimated_ani(reference: f64, identity: f64, scale: f64) -> f64 {
+    let ani = 1.0 - scale * (reference - identity);
     // Not `f64::min`, which would turn NaN into 1.
     if ani > 1.0 {
         1.0
@@ -3567,10 +3582,11 @@ mod tests {
     }
 
     #[test]
-    fn the_estimated_ani_is_at_most_one_and_unknown_without_an_identity() {
-        assert!((estimated_ani(0.99, 0.98) - 0.99).abs() < 1e-12);
-        assert_eq!(estimated_ani(0.99, 0.995), 1.0);
-        assert!(estimated_ani(0.99, f64::NAN).is_nan());
+    fn the_estimated_ani_scales_the_shortfall_and_is_at_most_one_and_unknown_without_an_identity() {
+        assert!((estimated_ani(0.99, 0.98, 1.0) - 0.99).abs() < 1e-12);
+        assert!((estimated_ani(0.99, 0.98, DIVERGENCE_SCALE) - 0.984).abs() < 1e-12);
+        assert_eq!(estimated_ani(0.99, 0.995, DIVERGENCE_SCALE), 1.0);
+        assert!(estimated_ani(0.99, f64::NAN, DIVERGENCE_SCALE).is_nan());
     }
 
     #[test]
