@@ -34,6 +34,7 @@ use crate::taxonomy::Taxonomy;
 
 pub(crate) mod community;
 pub(crate) mod evidence;
+pub mod genome_diff;
 mod likelihood_em;
 mod markers;
 mod output;
@@ -626,6 +627,10 @@ pub struct ProfilerConfig {
     /// species then align below the species identity cutoff.
     pub noisy_long_reads: bool,
 
+    /// Report strains beyond each species' first (`--strain`): not for long
+    /// reads whose sampled mean predicted base accuracy is below 0.93.
+    pub further_strains: bool,
+
     /// Minimum number of mapped bases to keep a mapping
     pub mapped_len: usize,
 
@@ -836,6 +841,7 @@ impl ProfilerConfig {
             identity: 0.95,
             identity_check_accuracy: None,
             noisy_long_reads: false,
+            further_strains: true,
             mapped_len: 50,
             breadth: None,
             chunk_breadth: None,

@@ -4,23 +4,27 @@
 //! among the species' genomes by the same match-quality EM. The genome with the
 //! largest share is the species' best-fit genome, and the mean identity of the
 //! species' fragments to it estimates how close the sample's strain is to it.
-//! At the genome level (`--strain`) a genome is also reported on its own when
-//! the fragments that clearly belong to it and match it at strain-level
-//! identity cover it evenly. A genome represented by marker genes never is:
-//! its genes are conserved and too short to tell strains apart. A genome
-//! reported on its own counts each of its fragments by the species' share of
-//! the fragment in the species-level EM times the genome EM's posterior, so
-//! that a fragment counts once within its species' rows: the species row
-//! keeps the rest of the species' reads.
+//! At the genome level (`--strain`) genomes are also reported on their own:
+//! the best-fit genome as the species' first strain, and up to two further
+//! strains, each the genome that the fragments telling it apart from the
+//! strains before it show ([`members_explained_by_genomes`]). A genome
+//! represented by marker genes never is: its genes are conserved and too short
+//! to tell strains apart. A genome reported on its own counts each of its
+//! fragments by the species' share of the fragment in the species-level EM
+//! times the genome EM's posterior, so that a fragment counts once within its
+//! species' rows; the species' reads that its genomes do not hold go to them
+//! in proportion to their reads, and the species then has no row of its own.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use rayon::prelude::*;
 
+use super::sites::SiteData;
 use super::{
-    add_placement, candidate_errors, estimated_ani, fold_candidate_of, fold_candidates,
-    longest_alignment, placement_identity, resolved_unit, tie_margin, tied_errors, with_errors,
-    CoverageTests, EmSettings, Fragment, GenomeEvidence, LONG_TIE_SHARE, MIN_JUDGED_SPECIES,
+    add_placement, candidate_errors, fold_candidate_of, fold_candidates, longest_alignment,
+    placement_identity, tie_margin, tied_errors, with_errors, CoverageTests, EmSettings, Fragment,
+    GenomeEvidence, LONG_TIE_SHARE, MIN_JUDGED_SPECIES,
 };
 use crate::profiler::community::MappingData;
 use crate::profiler::evidence::{
@@ -38,12 +42,6 @@ const GENOME_LONG_TIE_SHARE: f64 = 0.001;
 /// less this margin: a strain within 99.5 % ANI of the genome, for every read
 /// technology.
 const STRAIN_MARGIN: f64 = 0.005;
-/// A genome is reported on its own only when the fragments that the genome EM
-/// gives to it match it within sequencing error: an estimated ANI of at least
-/// this. Those fragments are the ones it fits best among the species' genomes,
-/// so a relative's estimate reads high; for a genome in the sample it stays
-/// within this of 1.
-const GENOME_ROW_ANI: f64 = 0.999;
 /// Fewest fragments a species' mean identity is taken over for it to set the
 /// reference identity ([`GenomeResult::reference_identity`]).
 const REFERENCE_FRAGMENTS: f64 = 1000.0;
@@ -100,7 +98,9 @@ pub(super) struct StrainDiagnostic {
     pub(super) resolved: u64,
     pub(super) gated: u64,
     pub(super) coverage: Option<EvidenceCoverage>,
-    pub(super) kept: bool,
+    /// A genome left with its species below [`SEPARABLE_MIN_SHARE`] of its reads, with its
+    /// share of the species' reads and its depth.
+    pub(super) below_floor: Option<(f64, f64)>,
 }
 
 /// The genome level of a sample.
@@ -117,26 +117,17 @@ pub(super) struct GenomeResult {
     /// strains rank among the best-matching ones, the second when no species
     /// of the sample has its own genome in the database.
     pub(super) reference_identity: f64,
-    /// The same median over the fragments that match the best-fit genome at
-    /// strain-level identity: the baseline of genome rows, whose fragments are
-    /// all such matches.
-    pub(super) strain_baseline_identity: f64,
     pub(super) diagnostics: Vec<StrainDiagnostic>,
-}
-
-/// Strain-level identity and the baseline that genome rows are measured
-/// against.
-#[derive(Clone, Copy)]
-struct StrainIdentity {
-    identity: f64,
-    baseline: f64,
+    /// Per genome with a row, one less the distance that the row was decided on.
+    pub(super) explained_ani: HashMap<u32, f64>,
+    /// The first strain of each species that has one: its best-fit genome.
+    pub(super) first_strains: HashSet<u32>,
 }
 
 /// One species' genome EM.
 struct SpeciesShare {
     taxid: u32,
     members: Vec<GenomeFragment>,
-    group_of: Vec<Option<usize>>,
     em: likelihood_em::EmResult,
     best_fit: u32,
 }
@@ -144,7 +135,9 @@ struct SpeciesShare {
 /// Settings shared by every species.
 pub(super) struct GenomeLevel {
     pub(super) policy: EvidencePolicy,
-    /// The sample's error rate, which sets the EM's error penalty.
+    /// The sample's error rate for identities: one minus it is the least
+    /// reference identity, and the baseline identity when no species is
+    /// measured.
     pub(super) error_rate: f64,
     pub(super) em: EmSettings,
     /// Report genomes on their own (`--strain`).
@@ -153,22 +146,28 @@ pub(super) struct GenomeLevel {
     /// the per-read classifications.
     pub(super) keep_shares: bool,
     pub(super) chunk_cutoff: f64,
-    pub(super) ratio_bounds: (f64, f64),
+    /// The reads' bases for the same-base test of a further strain (short reads).
+    pub(super) sites: Option<Arc<SiteData>>,
+    /// Report strains beyond each species' first ([`members_explained_by_genomes`]). Not on
+    /// long reads with more than about seven errors in 100 bases: a minor strain's few
+    /// differences (one in 1,000 bases between strains 99.9% apart) cannot then be told from
+    /// sequencing errors.
+    pub(super) further_strains: bool,
 }
 
 impl GenomeLevel {
-    /// The coverage tests of a genome reported on its own, corrected for
-    /// `multiple_tests` genomes.
+    /// The coverage tests that measure a genome reported on its own, corrected
+    /// for `multiple_tests` genomes. Its coverage is reported, not tested.
     pub(super) fn tests(&self, multiple_tests: usize) -> CoverageTests {
         CoverageTests {
             multiple_tests,
             chunk_cutoff: self.chunk_cutoff,
-            ratio_bounds: self.ratio_bounds,
+            // No breadth-ratio bounds: a genome's coverage is not tested.
+            ratio_bounds: (0.0, 0.0),
             // Marker genomes are never reported on their own.
             markers: None,
             min_marker_genes: 0,
-            // A genome row needs the amount test; the species tests alone
-            // keep a species at low abundance.
+            // Only the species tests keep a species at low abundance.
             low_abundance: false,
         }
     }
@@ -186,37 +185,39 @@ pub(super) fn resolve(
     labels: &HashMap<u32, ProfileRank>,
     level: &GenomeLevel,
 ) -> GenomeResult {
-    let shares = genome_fragments(data, fragments, species_of, level.policy)
-        .into_iter()
-        .collect::<Vec<_>>()
-        .into_par_iter()
-        .map(|(taxid, members)| {
-            let mut groups = ReadGroups::default();
-            let mut candidates = Vec::new();
-            let group_of = members
-                .iter()
-                .map(|m| {
-                    candidates.clear();
-                    candidates.extend(m.genomes.iter().map(|g| (g.0, g.1)));
-                    groups.add(&mut candidates)
-                })
-                .collect::<Vec<_>>();
-            let em = level.em.run(&groups);
-            let best_fit = em
-                .weight
-                .iter()
-                .max_by(|a, b| a.1.total_cmp(b.1).then(b.0.cmp(a.0)))
-                .map(|(&assembly, _)| assembly)
-                .expect("a species has at least one genome");
-            SpeciesShare {
-                taxid,
-                members,
-                group_of,
-                em,
-                best_fit,
-            }
-        })
-        .collect::<Vec<_>>();
+    let shares = genome_fragments(
+        data,
+        fragments,
+        species_of,
+        level.policy,
+        level.report_strains,
+    )
+    .into_iter()
+    .collect::<Vec<_>>()
+    .into_par_iter()
+    .map(|(taxid, members)| {
+        let mut groups = ReadGroups::default();
+        let mut candidates = Vec::new();
+        for m in &members {
+            candidates.clear();
+            candidates.extend(m.genomes.iter().map(|g| (g.0, g.1)));
+            groups.add(&mut candidates);
+        }
+        let em = level.em.run(&groups);
+        let em_best = em
+            .weight
+            .iter()
+            .max_by(|a, b| a.1.total_cmp(b.1).then(b.0.cmp(a.0)))
+            .map(|(&assembly, _)| assembly)
+            .expect("a species has at least one genome");
+        SpeciesShare {
+            taxid,
+            members,
+            em,
+            best_fit: em_best,
+        }
+    })
+    .collect::<Vec<_>>();
     let best_fit = shares.iter().map(|s| (s.taxid, s.best_fit)).collect();
     let identity = identity_to_best_fit(data, &best_fit, level.policy);
     let baseline_identity = weighted_median(
@@ -232,25 +233,15 @@ pub(super) fn resolve(
         .map(|(_, m)| m.0)
         .fold(1.0 - level.error_rate, f64::max);
     let strain_identity = baseline_identity - STRAIN_MARGIN;
-    let strain = StrainIdentity {
-        identity: strain_identity,
-        baseline: weighted_median(
-            shares
-                .iter()
-                .filter(|s| !labels.contains_key(&s.taxid))
-                .map(|s| strain_level_identity(&s.members, s.best_fit, strain_identity)),
-        )
-        .unwrap_or(baseline_identity),
-    };
     // Species are independent; their results are taken in their order.
     let found = shares
         .into_par_iter()
         .map(|share| {
             let mut diagnostics = Vec::new();
-            let (strains, shares) = if level.report_strains {
-                strain_genomes(data, &share, strain, level, &mut diagnostics)
+            let (strains, shares, explained_ani, first) = if level.report_strains {
+                strain_genomes(data, &share, strain_identity, level, &mut diagnostics)
             } else {
-                (Vec::new(), StrainShares::default())
+                (Vec::new(), StrainShares::default(), HashMap::new(), None)
             };
             let genomes = SpeciesGenomes {
                 best_fit: share.best_fit,
@@ -258,39 +249,27 @@ pub(super) fn resolve(
                 strains,
                 shares,
             };
-            (share.taxid, genomes, diagnostics)
+            (share.taxid, genomes, diagnostics, explained_ani, first)
         })
         .collect::<Vec<_>>();
     let mut species = HashMap::new();
     let mut diagnostics = Vec::new();
-    for (taxid, genomes, rows) in found {
+    let mut explained_ani = HashMap::new();
+    let mut first_strains = HashSet::new();
+    for (taxid, genomes, rows, ani, first) in found {
         species.insert(taxid, genomes);
         diagnostics.extend(rows);
+        explained_ani.extend(ani);
+        first_strains.extend(first);
     }
     GenomeResult {
         species,
         baseline_identity,
         reference_identity,
-        strain_baseline_identity: strain.baseline,
         diagnostics,
+        explained_ani,
+        first_strains,
     }
-}
-
-/// Mean identity to `assembly` of the fragments that match it at
-/// `strain_identity` or above, and their number.
-fn strain_level_identity(
-    members: &[GenomeFragment],
-    assembly: u32,
-    strain_identity: f64,
-) -> (f64, f64) {
-    let (sum, count) = members
-        .iter()
-        .filter_map(|m| m.genomes.iter().find(|g| g.0 == assembly).map(|g| g.2))
-        .filter(|&identity| identity >= strain_identity)
-        .fold((0.0, 0.0), |(sum, count), identity| {
-            (sum + identity, count + 1.0)
-        });
-    (if count > 0.0 { sum / count } else { f64::NAN }, count)
 }
 
 /// Median of `(value, weight)` pairs (one per species) with finite values
@@ -318,6 +297,7 @@ fn genome_fragments(
     fragments: &[Fragment],
     species_of: &[Option<(u32, f64)>],
     policy: EvidencePolicy,
+    leveled: bool,
 ) -> HashMap<u32, Vec<GenomeFragment>> {
     let resolved = fragments
         .iter()
@@ -330,7 +310,7 @@ fn genome_fragments(
         policy,
         &resolved,
         (|r| r.0.read, |r| r.1),
-        |_, candidate| Some(candidate_genomes(candidate?, policy)),
+        |_, candidate| Some(candidate_genomes(candidate?, policy, leveled)),
         |&(fragment, taxid, share), genomes| {
             if let Some(genomes) = genomes {
                 out.entry(taxid).or_default().push(GenomeFragment {
@@ -346,10 +326,14 @@ fn genome_fragments(
 }
 
 /// A species candidate's genomes with errors and identity; genomes within
-/// the tie margin of the best get the best errors.
+/// the tie margin of the best get the best errors. With `leveled` (the genome
+/// level), the mapper scores a long read alike on genomes that are identical
+/// along it ([`metam::mapper::MapParams::level_long_reads`]), so one edit more
+/// is a real difference, as on short reads.
 fn candidate_genomes(
     candidate: &TerminalCandidate,
     policy: EvidencePolicy,
+    leveled: bool,
 ) -> Vec<(u32, f64, f64)> {
     let longest = longest_alignment(candidate.placements.iter());
     let mut genomes = candidate
@@ -364,7 +348,11 @@ fn candidate_genomes(
         })
         .collect::<Vec<_>>();
     let fewest = genomes.iter().map(|g| g.1).fold(f64::INFINITY, f64::min);
-    let margin = tie_margin(policy.mode, longest, GENOME_LONG_TIE_SHARE);
+    let margin = if policy.mode == EvidenceMode::Long && leveled {
+        tie_margin(EvidenceMode::Single, longest, GENOME_LONG_TIE_SHARE)
+    } else {
+        tie_margin(policy.mode, longest, GENOME_LONG_TIE_SHARE)
+    };
     for genome in &mut genomes {
         genome.1 = tied_errors(genome.1, fewest, margin);
     }
@@ -443,79 +431,603 @@ fn best_fit_identities(
         .collect()
 }
 
-/// Genomes of one species reported on their own: strain-level coverage from
-/// fragments that resolve to a genome (posterior >= RESOLVE_POSTERIOR) at
-/// strain-level identity, the chunk-breadth cutoff and breadth ratios, and a
-/// second genome EM over the kept genomes for their reads and depth, with each
+/// Genomes of one species reported on their own ([`members_explained_by_genomes`]), with
+/// their coverage from the fragments they explain at strain-level identity (reported, not
+/// tested), and a second genome EM over them for their reads and depth, with each
 /// fragment's shares of them when [`GenomeLevel::keep_shares`].
 fn strain_genomes(
     data: &MappingData,
     share: &SpeciesShare,
-    strain: StrainIdentity,
+    strain_identity: f64,
     level: &GenomeLevel,
     diagnostics: &mut Vec<StrainDiagnostic>,
-) -> (Vec<StrainGenome>, StrainShares) {
-    let resolved = members_resolved_to_genomes(data, share, strain.identity);
+) -> (
+    Vec<StrainGenome>,
+    StrainShares,
+    HashMap<u32, f64>,
+    Option<u32>,
+) {
+    let resolved = members_explained_by_genomes(
+        data,
+        level.policy,
+        share,
+        strain_identity,
+        level.sites.as_deref(),
+        level.further_strains,
+    );
+    // The rows' coverage is reported, not tested: a further strain's strain-level fragments
+    // are mostly those of the strains before it, wherever the genomes are alike.
     let evidence = strain_level_evidence(data, share.taxid, &resolved.strain_level, level);
     push_genome_diagnostics(share, &resolved.counts, &evidence, diagnostics);
     let kept = evidence
         .into_iter()
-        .filter(|(_, genome)| genome.kept)
         .map(|(assembly, genome)| {
             let coverage = genome.coverage.expect("measured above");
             (assembly, (coverage, genome.assembly.asm_len))
         })
         .collect();
-    genomes_within_ani(&share.members, kept, strain, level)
+    let (strains, shares, below) =
+        genomes_within_ani(&share.members, kept, strain_identity, level, &resolved.ani);
+    for (assembly, of_reads, depth) in below {
+        if let Some(diagnostic) = diagnostics
+            .iter_mut()
+            .rev()
+            .find(|d| d.taxid == share.taxid && d.assembly_id == assembly)
+        {
+            diagnostic.below_floor = Some((of_reads, depth));
+        }
+    }
+    (strains, shares, resolved.ani, resolved.first)
 }
 
-/// The fragments of a species that resolve to one of its genomes.
+/// Differences per base up to which a set of genomes counts as the sample's own strains:
+/// four in 100 kb. An indexed strain itself leaves fragments to other genomes, through
+/// sequencing errors and the mapper's limits, and more of long reads than of short ones; the
+/// share of fragments that this distance leaves unexplained grows with their length as well.
+const EXACT_DISTANCE: f64 = 4e-5;
+
+/// A further genome is one of the sample's strains only if it explains more than this
+/// share of the fragments that the genomes before it leave unexplained. A second strain
+/// explains nearly all of them; what errors or an unindexed strain leave unexplained is
+/// spread over many genomes, none of which explains much of it.
+const EXPLAINS_THE_REST: f64 = 0.5;
+
+/// Most genomes of one species that are reported as the sample's own strains.
+const EXACT_GENOMES: usize = 3;
+
+/// Fewest overlapping fragments that decide whether two genomes' reads lie at the same places.
+const SAME_PLACE_PARTNERS: usize = 10;
+
+/// A further strain is confirmed when the fragments that overlap its own fit the strains
+/// before it at least this often, relative to how often fragments do so everywhere.
+const SAME_PLACE_SHARE: f64 = 0.5;
+
+/// Most fragments of the further strain whose surroundings are examined.
+const SAME_PLACE_ANCHORS: usize = 20_000;
+
+/// What lies around the fragments that fit a further genome better than the genomes before it.
+#[derive(Clone, Copy)]
+struct SamePlace {
+    /// Reads that overlap them by half or more and fit one side better.
+    partners: usize,
+    /// Share of the partners that fit the genomes before it better.
+    mixed: f64,
+    /// Share of all fragments that fit one side better which fit the genomes before it better.
+    everywhere: f64,
+}
+
+impl SamePlace {
+    fn confirms(&self) -> bool {
+        self.partners >= SAME_PLACE_PARTNERS && self.mixed >= SAME_PLACE_SHARE * self.everywhere
+    }
+}
+
+/// Whether the reads that fit `candidate` better and the reads that fit the genomes of `set`
+/// better lie at the same places: the test of [`separable_genome`] for a further strain where
+/// the same-base test does not decide.
+///
+/// Counts of fragments cannot tell two strains from one strain that is not in the database
+/// and resembles one genome here and another there: both leave fragments that fit the
+/// first genome better and fragments that fit the second better. Places can. Where two
+/// genomes differ, a sample that holds both holds reads of both, so the fragments that fit
+/// one better and those that fit the other better overlap, in the proportion in which they
+/// occur everywhere. One strain has a single sequence at each place, so every fragment
+/// over it fits the same genome better.
+///
+/// Places are taken on the first genome of `set`, from the alignments already in memory.
+fn seen_at_the_same_places(
+    data: &MappingData,
+    policy: EvidencePolicy,
+    share: &SpeciesShare,
+    set: &[u32],
+    candidate: u32,
+) -> SamePlace {
+    let on = set[0];
+    // 1: fits the candidate better; -1: fits a genome of the set better. A genome that the
+    // fragment does not list fits it worse than one that it lists.
+    let items = share
+        .members
+        .iter()
+        .filter_map(|member| {
+            let (mut of_set, mut of_candidate, mut placed) = (f64::INFINITY, f64::INFINITY, false);
+            for g in &member.genomes {
+                placed |= g.0 == on;
+                if g.0 == candidate {
+                    of_candidate = g.1;
+                } else if set.contains(&g.0) {
+                    of_set = of_set.min(g.1);
+                }
+            }
+            let side = if of_candidate < of_set {
+                1i8
+            } else if of_set < of_candidate {
+                -1i8
+            } else {
+                0i8
+            };
+            (placed && side != 0).then_some((member.read, side))
+        })
+        .collect::<Vec<(usize, i8)>>();
+    let fit_set = items.iter().filter(|item| item.1 < 0).count();
+    let everywhere = fit_set as f64 / items.len().max(1) as f64;
+    let taxid = share.taxid;
+    // Reference, start, end, side, read.
+    let mut spans: Vec<(u32, u32, u32, i8, usize)> = Vec::new();
+    fold_candidate_of(
+        data,
+        policy,
+        &items,
+        (|item| item.0, |_| taxid),
+        |_, candidate| {
+            candidate.and_then(|candidate| {
+                candidate
+                    .placements
+                    .iter()
+                    .find(|p| p.assembly_id == on)
+                    .map(|p| (p.reference_id, p.span, p.mate_span))
+            })
+        },
+        |item, place| {
+            if let Some((reference, span, mate_span)) = place {
+                for (start, end) in [span, mate_span] {
+                    if end > start {
+                        spans.push((reference, start, end, item.1, item.0));
+                    }
+                }
+            }
+        },
+    );
+    spans.sort_unstable();
+    let longest = spans.iter().map(|s| s.2 - s.1).max().unwrap_or(0);
+    let stride = spans
+        .iter()
+        .filter(|s| s.3 > 0)
+        .count()
+        .div_ceil(SAME_PLACE_ANCHORS)
+        .max(1);
+    let (mut seen, mut with_set, mut with_candidate) = (0usize, 0usize, 0usize);
+    for (i, a) in spans.iter().enumerate() {
+        if a.3 <= 0 {
+            continue;
+        }
+        seen += 1;
+        if (seen - 1) % stride != 0 {
+            continue;
+        }
+        let mut count = |b: &(u32, u32, u32, i8, usize)| {
+            let overlap = a.2.min(b.2).saturating_sub(a.1.max(b.1));
+            if b.4 != a.4 && overlap > 0 && 2 * overlap >= (a.2 - a.1).min(b.2 - b.1) {
+                if b.3 < 0 {
+                    with_set += 1;
+                } else {
+                    with_candidate += 1;
+                }
+            }
+        };
+        spans[i + 1..]
+            .iter()
+            .take_while(|b| b.0 == a.0 && b.1 < a.2)
+            .for_each(&mut count);
+        spans[..i]
+            .iter()
+            .rev()
+            .take_while(|b| b.0 == a.0 && b.1 + longest > a.1)
+            .for_each(&mut count);
+    }
+    let partners = with_set + with_candidate;
+    SamePlace {
+        partners,
+        mixed: with_set as f64 / partners.max(1) as f64,
+        everywhere,
+    }
+}
+
+/// Errors by which a further genome must fit a fragment better than every genome before it
+/// for the fragment to count for it. A sequencing error turns a fragment towards another
+/// genome only where it makes that genome's base, about one error in three at a place where
+/// the genomes differ; two such errors in one fragment almost never happen.
+const SEPARABLE_MARGIN: f64 = 2.0;
+
+/// Least share of its species' reads that a genome needs for a row of its own; below it its
+/// reads stay with the species. Reads of other samples of the same sequencing run (index
+/// hopping, barcode bleed) put a few hundredths of a percent of a sample's reads into a
+/// species' genomes, in proportion to the sample's reads rather than to depth.
+pub(super) const SEPARABLE_MIN_SHARE: f64 = 0.001;
+
+/// Fewest fragments, each counted by its species' share of it, that a further strain needs.
+const SEPARABLE_FRAGMENTS: f64 = 20.0;
+/// Bases of the first genome per window in which the fragments are placed.
+const SEPARABLE_WINDOW: u32 = 10_000;
+/// Share of the expected windows that a further strain's fragments must reach.
+const SEPARABLE_SPREAD: f64 = 0.5;
+
+/// The genome that the sample holds as a further strain beside the genomes of `set`, judged
+/// only by the fragments that tell it from them.
+///
+/// Coverage cannot decide a further strain: the fragments that match it at strain-level
+/// identity are mostly those of the strains before it, wherever the genomes are alike, so
+/// their coverage follows where the genomes are alike, not where the further strain is, and a
+/// minor strain fails the evenness test. Nor can the fragments that the strains before it
+/// leave unexplained: a minor strain leaves no more of them than sequencing errors could.
+///
+/// Here a fragment counts for a genome outside the set when that genome fits it best and has
+/// at least [`SEPARABLE_MARGIN`] fewer errors on it than the genomes of the set (a fragment
+/// that no genome of the set lists lies outside their shared sequence and is not counted).
+/// The genome with the most such fragments is the candidate. Where the species' reads' bases
+/// were counted, the first further strain is decided by the same-base test of the candidate
+/// against the first genome ([`SiteData::test`]). Otherwise the candidate is a further strain
+/// when
+/// - it has at least [`SEPARABLE_FRAGMENTS`] of them, and more than [`EXPLAINS_THE_REST`] of
+///   all fragments that some genome outside the set fits that much better;
+/// - they lie where the fragments that fit the set better by the margin lie, as two strains
+///   that differ along the whole genome leave them: placed on the first genome in windows of
+///   [`SEPARABLE_WINDOW`] bases, they reach at least [`SEPARABLE_SPREAD`] of the windows they
+///   would reach if they fell into each window in proportion to the set's fragments there.
+///   Fragments of a repeat or of one recombined segment that fit another genome better pile
+///   up in a few windows;
+/// - and they are seen at the same places as the set's ([`seen_at_the_same_places`]).
+fn separable_genome(
+    data: &MappingData,
+    policy: EvidencePolicy,
+    share: &SpeciesShare,
+    set: &[u32],
+    fewest: &[f64],
+    is_marker: &dyn Fn(u32) -> bool,
+    sites: Option<&SiteData>,
+) -> Option<u32> {
+    let members = &share.members;
+    let of_set = members
+        .iter()
+        .map(|member| {
+            member
+                .genomes
+                .iter()
+                .filter(|g| set.contains(&g.0))
+                .map(|g| g.1)
+                .fold(f64::INFINITY, f64::min)
+        })
+        .collect::<Vec<_>>();
+    let mut gain: HashMap<u32, f64> = HashMap::new();
+    let mut total = 0.0;
+    for ((member, &of_set), &fewest) in members.iter().zip(&of_set).zip(fewest) {
+        if !of_set.is_finite() {
+            continue;
+        }
+        let mut counted = false;
+        for g in member.genomes.iter().filter(|g| {
+            g.1 <= fewest
+                && of_set - g.1 >= SEPARABLE_MARGIN
+                && !set.contains(&g.0)
+                && !is_marker(g.0)
+        }) {
+            *gain.entry(g.0).or_insert(0.0) += member.share;
+            counted = true;
+        }
+        if counted {
+            total += member.share;
+        }
+    }
+    let (candidate, gained) = gain
+        .into_iter()
+        .max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0)))?;
+    let on = set[0];
+    let taxid = share.taxid;
+    let name = |genome: u32| data.assembly_names.get(genome as usize).map(|name| &**name);
+    let site = sites
+        .filter(|_| set.len() == 1)
+        .and_then(|sites| sites.test(taxid, name(on)?, name(candidate)?));
+    if let Some(site) = site {
+        return site.further().then_some(candidate);
+    }
+    if !(gained >= SEPARABLE_FRAGMENTS && gained > EXPLAINS_THE_REST * total) {
+        return None;
+    }
+    // The fragments placed on the first genome that fit the candidate or the set better by
+    // the margin, per window of the first genome: (fit the set better, fit the candidate
+    // better).
+    let items = members
+        .iter()
+        .zip(&of_set)
+        .filter_map(|(member, &of_set)| {
+            let of_candidate = member.genomes.iter().find(|g| g.0 == candidate)?.1;
+            if !of_set.is_finite() || !member.genomes.iter().any(|g| g.0 == on) {
+                return None;
+            }
+            if of_set - of_candidate >= SEPARABLE_MARGIN {
+                Some((member.read, true))
+            } else if of_candidate - of_set >= SEPARABLE_MARGIN {
+                Some((member.read, false))
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<(usize, bool)>>();
+    let mut windows: HashMap<(u32, u32), (u32, u32)> = HashMap::new();
+    fold_candidate_of(
+        data,
+        policy,
+        &items,
+        (|item| item.0, |_| taxid),
+        |_, built| {
+            built.and_then(|built| {
+                built
+                    .placements
+                    .iter()
+                    .find(|p| p.assembly_id == on)
+                    .map(|p| (p.reference_id, p.span.0))
+            })
+        },
+        |item, place| {
+            if let Some((reference, start)) = place {
+                let cell = windows
+                    .entry((reference, start / SEPARABLE_WINDOW))
+                    .or_insert((0, 0));
+                if item.1 {
+                    cell.1 += 1;
+                } else {
+                    cell.0 += 1;
+                }
+            }
+        },
+    );
+    let of_the_set: u32 = windows.values().map(|w| w.0).sum();
+    let placed: u32 = windows.values().map(|w| w.1).sum();
+    let expected: f64 = windows
+        .values()
+        .filter(|w| w.0 > 0)
+        .map(|w| 1.0 - (-f64::from(placed) * f64::from(w.0) / f64::from(of_the_set)).exp())
+        .sum();
+    let reached = windows.values().filter(|w| w.0 > 0 && w.1 > 0).count();
+    let spread = if expected > 0.0 {
+        reached as f64 / expected
+    } else {
+        0.0
+    };
+    (spread >= SEPARABLE_SPREAD
+        && seen_at_the_same_places(data, policy, share, set, candidate).confirms())
+    .then_some(candidate)
+}
+
+/// The genomes of a species that get a row, each with the distance its row is decided on.
+///
+/// A fragment is explained by a genome that has the fewest errors on it, alone or tied: two
+/// strains that are both present tie on most fragments. Distances are measured on all the
+/// species' fragments, not on those that resolve to a genome: those are by construction the
+/// ones it fits best, so they say little about how far the sample is from it.
+///
+/// The best-fit genome comes first, and then, while fragments are left unexplained, the
+/// genome that explains most of them, if it explains more than [`EXPLAINS_THE_REST`] of
+/// them. If these genomes (at most [`EXACT_GENOMES`]) leave no more fragments unexplained
+/// than differences of [`EXACT_DISTANCE`] per base would, they are the sample's own strains,
+/// and the first strain's distance from the sample is measured on all of them: the errors
+/// they have beyond the fewest any genome has, per base of the fragments that list one of
+/// them. Otherwise the sample holds a strain that is not in the database, and the best-fit
+/// genome stands for it, at its own distance measured the same way. Sequencing errors count
+/// against every genome alike and cancel.
+///
+/// Only the first strain, the best-fit genome, is taken from these genomes; further strains
+/// are the genomes that the fragments telling them apart from the strains before them show
+/// ([`separable_genome`]), none without [`GenomeLevel::further_strains`]. Each row is
+/// decided by its measured distance, not by the coverage tests.
+fn members_explained_by_genomes(
+    data: &MappingData,
+    policy: EvidencePolicy,
+    share: &SpeciesShare,
+    strain_identity: f64,
+    sites: Option<&SiteData>,
+    further_strains: bool,
+) -> ResolvedMembers {
+    let none = || ResolvedMembers {
+        ani: HashMap::new(),
+        counts: HashMap::new(),
+        strain_level: Vec::new(),
+        first: None,
+    };
+    let is_marker = |assembly: u32| {
+        data.marker_model
+            .as_deref()
+            .is_some_and(|model| model.is_marker_genome(assembly))
+    };
+    if is_marker(share.best_fit) {
+        return none();
+    }
+    let members = &share.members;
+    let fewest = members
+        .iter()
+        .map(|m| m.genomes.iter().map(|g| g.1).fold(f64::INFINITY, f64::min))
+        .collect::<Vec<_>>();
+    let total: f64 = members.iter().map(|m| m.share).sum();
+    if total <= 0.0 {
+        return none();
+    }
+    let mean_bases = members.iter().map(|m| m.share * m.bases).sum::<f64>() / total;
+    let allowed = total * (1.0 - (-mean_bases * EXACT_DISTANCE).exp());
+    let mut explained = vec![false; members.len()];
+    let mut unexplained = total;
+    let mut set = Vec::new();
+    let mut next = Some(share.best_fit);
+    while let Some(genome) = next.take() {
+        set.push(genome);
+        for (i, member) in members.iter().enumerate() {
+            if !explained[i]
+                && member
+                    .genomes
+                    .iter()
+                    .any(|g| g.0 == genome && g.1 <= fewest[i])
+            {
+                explained[i] = true;
+                unexplained -= member.share;
+            }
+        }
+        if set.len() == EXACT_GENOMES || unexplained <= allowed {
+            break;
+        }
+        let mut gain: HashMap<u32, f64> = HashMap::new();
+        for (i, member) in members.iter().enumerate() {
+            if !explained[i] {
+                for g in member.genomes.iter().filter(|g| g.1 <= fewest[i]) {
+                    *gain.entry(g.0).or_insert(0.0) += member.share;
+                }
+            }
+        }
+        let best = gain
+            .into_iter()
+            .filter(|(assembly, _)| !is_marker(*assembly))
+            .max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0)));
+        if let Some((assembly, gained)) = best {
+            if gained > EXPLAINS_THE_REST * unexplained {
+                next = Some(assembly);
+            }
+        }
+    }
+    // The path ends at the first step within the tolerance: these genomes are the sample's
+    // own strains if that step is.
+    let exact = unexplained <= allowed;
+    // The errors that the genomes of a set have on the fragments that list one of them,
+    // beyond the fewest any genome has there, and the bases of those fragments.
+    let excess_of = |set: &[u32]| {
+        let (mut excess, mut bases) = (0.0, 0.0);
+        for (member, fewest) in members.iter().zip(&fewest) {
+            let of_set = member
+                .genomes
+                .iter()
+                .filter(|g| set.contains(&g.0))
+                .map(|g| g.1)
+                .fold(f64::INFINITY, f64::min);
+            if of_set.is_finite() {
+                excess += member.share * (of_set - fewest).max(0.0);
+                bases += member.share * member.bases;
+            }
+        }
+        (excess, bases)
+    };
+    // The distance of the set from the sample: the differences per base that would leave
+    // as many fragments unexplained.
+    let mut set_ani =
+        1.0 + (1.0 - (unexplained / total).clamp(0.0, 0.999_999)).ln() / mean_bases.max(1.0);
+    if exact {
+        // The differences per base that are there, as for a near relative below. (One
+        // difference on every unexplained fragment gives the same figure as above; a strain
+        // that is not indexed and still within the tolerance has more.)
+        let (excess, bases) = excess_of(&set);
+        if bases > 0.0 {
+            set_ani = 1.0 - excess / bases;
+        }
+    }
+    if !exact {
+        // Not the sample's own strains: the best-fit genome stands for the sample's strain.
+        let (excess, bases) = excess_of(&[share.best_fit]);
+        set.clear();
+        if bases > 0.0 {
+            set.push(share.best_fit);
+            set_ani = 1.0 - excess / bases;
+        }
+    }
+    // After the first strain, the genomes that the fragments telling them apart show to be
+    // further strains; none on long reads with many errors
+    // ([`GenomeLevel::further_strains`]).
+    set.truncate(1);
+    while further_strains && !set.is_empty() && set.len() < EXACT_GENOMES {
+        let Some(genome) = separable_genome(data, policy, share, &set, &fewest, &is_marker, sites)
+        else {
+            break;
+        };
+        set.push(genome);
+    }
+    // Each further strain's distance from the sample's strain it stands for: the errors it has
+    // beyond the fewest any genome has, per base, on the fragments it fits better than the
+    // genomes before it and that one of them also aligns. Sequencing errors count against
+    // every genome alike and cancel, so the measure holds whatever the reads' error rate (the
+    // identity of its reads does not: a strain sequenced with more errors than the rest of the
+    // sample reads as a relative). A fragment that no genome before it aligns may be the first
+    // strain's own sequence that its genome lacks and the further genome has; its errors there
+    // are the first strain's distance, not the further strain's.
+    let mut separable_ani = HashMap::new();
+    for (k, &genome) in set.iter().enumerate().skip(1) {
+        let before = &set[..k];
+        let (mut excess, mut bases) = (0.0, 0.0);
+        for (member, &fewest) in members.iter().zip(&fewest) {
+            let Some(own) = member.genomes.iter().find(|g| g.0 == genome).map(|g| g.1) else {
+                continue;
+            };
+            let of_before = member
+                .genomes
+                .iter()
+                .filter(|g| before.contains(&g.0))
+                .map(|g| g.1)
+                .fold(f64::INFINITY, f64::min);
+            if own < of_before && of_before.is_finite() {
+                excess += member.share * (own - fewest).max(0.0);
+                bases += member.share * member.bases;
+            }
+        }
+        if bases > 0.0 {
+            separable_ani.insert(genome, 1.0 - excess / bases);
+        }
+    }
+    let mut counts_of: HashMap<u32, (u64, u64)> = HashMap::new();
+    let mut strain_level = Vec::new();
+    for (member, fewest) in members.iter().zip(&fewest) {
+        for g in member
+            .genomes
+            .iter()
+            .filter(|g| set.contains(&g.0) && g.1 <= *fewest)
+        {
+            let counts = counts_of.entry(g.0).or_insert((0, 0));
+            counts.0 += 1;
+            if g.2 >= strain_identity {
+                counts.1 += 1;
+                strain_level.push((member.read, g.0));
+            }
+        }
+    }
+    ResolvedMembers {
+        ani: set
+            .iter()
+            .map(|&assembly| {
+                let ani = separable_ani.get(&assembly).copied().unwrap_or(set_ani);
+                (assembly, ani)
+            })
+            .collect(),
+        counts: counts_of,
+        strain_level,
+        first: set.first().copied(),
+    }
+}
+
+/// The genomes of a species that get a row, with the fragments they explain.
 struct ResolvedMembers {
+    /// One less the distance each genome's row is decided on.
+    ani: HashMap<u32, f64>,
     /// Per genome, their number and how many match it at strain-level identity.
     counts: HashMap<u32, (u64, u64)>,
     /// The strain-level fragments with their genome.
     strain_level: Vec<(usize, u32)>,
+    /// The first strain, which the others are found from.
+    first: Option<u32>,
 }
 
-fn members_resolved_to_genomes(
-    data: &MappingData,
-    share: &SpeciesShare,
-    strain_identity: f64,
-) -> ResolvedMembers {
-    let mut counts_of: HashMap<u32, (u64, u64)> = HashMap::new();
-    let mut strain_level = Vec::new();
-    for (member, group) in share.members.iter().zip(&share.group_of) {
-        let Some(assembly) = group.and_then(|g| resolved_unit(&share.em.posteriors[g])) else {
-            continue;
-        };
-        if data
-            .marker_model
-            .as_deref()
-            .is_some_and(|model| model.is_marker_genome(assembly))
-        {
-            continue;
-        }
-        let identity = member
-            .genomes
-            .iter()
-            .find(|g| g.0 == assembly)
-            .map_or(0.0, |g| g.2);
-        let counts = counts_of.entry(assembly).or_insert((0, 0));
-        counts.0 += 1;
-        if identity < strain_identity {
-            continue;
-        }
-        counts.1 += 1;
-        strain_level.push((member.read, assembly));
-    }
-    ResolvedMembers {
-        counts: counts_of,
-        strain_level,
-    }
-}
-
-/// Each genome's coverage from its strain-level fragments, with the outcome
-/// of the coverage tests.
+/// Each genome's coverage from its strain-level fragments.
 fn strain_level_evidence(
     data: &MappingData,
     taxid: u32,
@@ -537,15 +1049,13 @@ fn strain_level_evidence(
     );
     let tests = level.tests(evidence.len().max(1));
     for (&assembly, genome) in evidence.iter_mut() {
-        let coverage = tests.measure(assembly, &mut genome.assembly);
-        genome.kept = tests.covers(&coverage);
-        genome.coverage = Some(coverage);
+        genome.coverage = Some(tests.measure(assembly, &mut genome.assembly));
     }
     evidence
 }
 
-/// One decision row for each genome of the species that fragments resolved
-/// to, and for its best-fit genome, in assembly-id order.
+/// One decision row for each genome of the species with a row, and for its
+/// best-fit genome, in assembly-id order.
 fn push_genome_diagnostics(
     share: &SpeciesShare,
     resolved: &HashMap<u32, (u64, u64)>,
@@ -560,9 +1070,7 @@ fn push_genome_diagnostics(
     listed.sort_unstable();
     for assembly in listed {
         let (resolved, gated) = resolved.get(&assembly).copied().unwrap_or((0, 0));
-        let (coverage, kept) = evidence
-            .get(&assembly)
-            .map_or((None, false), |genome| (genome.coverage, genome.kept));
+        let coverage = evidence.get(&assembly).and_then(|genome| genome.coverage);
         diagnostics.push(StrainDiagnostic {
             taxid: share.taxid,
             assembly_id: assembly,
@@ -571,24 +1079,28 @@ fn push_genome_diagnostics(
             resolved,
             gated,
             coverage,
-            kept,
+            below_floor: None,
         });
     }
 }
 
 /// Second genome EM over the `kept` genomes, with the fragments that match at
 /// least one of them at strain-level identity; the rest stay with the
-/// species. A genome whose fragments do not match it within sequencing error
-/// is dropped and the EM rerun over the rest.
+/// species. A genome without a measured distance in `decided` is dropped, and
+/// so is a genome below [`SEPARABLE_MIN_SHARE`] of the species' reads,
+/// returned with its share and depth; the EM is then rerun over the rest.
 fn genomes_within_ani(
     members: &[GenomeFragment],
     mut kept: HashMap<u32, (EvidenceCoverage, f64)>,
-    strain: StrainIdentity,
+    strain_identity: f64,
     level: &GenomeLevel,
-) -> (Vec<StrainGenome>, StrainShares) {
+    decided: &HashMap<u32, f64>,
+) -> (Vec<StrainGenome>, StrainShares, Vec<(u32, f64, f64)>) {
+    let species_reads: f64 = members.iter().map(|member| member.share).sum();
+    let mut below = Vec::new();
     loop {
         if kept.is_empty() {
-            return (Vec::new(), StrainShares::default());
+            return (Vec::new(), StrainShares::default(), below);
         }
         let KeptShares {
             em,
@@ -596,7 +1108,7 @@ fn genomes_within_ani(
             reads,
             bases,
             identity,
-        } = share_among_kept(members, &kept, strain.identity, level);
+        } = share_among_kept(members, &kept, strain_identity, level);
         let mean_identity = |assembly: &u32| {
             identity
                 .get(assembly)
@@ -605,16 +1117,29 @@ fn genomes_within_ani(
         };
         let failing = kept
             .keys()
-            .filter(|assembly| {
-                let ani = estimated_ani(strain.baseline, mean_identity(assembly), 1.0);
-                ani.is_nan() || ani < GENOME_ROW_ANI
-            })
+            .filter(|assembly| decided.get(*assembly).is_none_or(|ani| ani.is_nan()))
             .copied()
             .collect::<Vec<_>>();
         if !failing.is_empty() {
             for assembly in failing {
                 kept.remove(&assembly);
             }
+            continue;
+        }
+        let thin = kept
+            .iter()
+            .filter_map(|(&assembly, &(_, asm_len))| {
+                let of_reads =
+                    reads.get(&assembly).copied().unwrap_or(0.0) / species_reads.max(1e-12);
+                let depth = bases.get(&assembly).copied().unwrap_or(0.0) / asm_len.max(1.0);
+                (of_reads < SEPARABLE_MIN_SHARE).then_some((assembly, of_reads, depth))
+            })
+            .collect::<Vec<_>>();
+        if !thin.is_empty() {
+            for &(assembly, _, _) in &thin {
+                kept.remove(&assembly);
+            }
+            below.extend(thin);
             continue;
         }
         let mut strains = kept
@@ -645,7 +1170,7 @@ fn genomes_within_ani(
         } else {
             StrainShares::default()
         };
-        return (strains, shares);
+        return (strains, shares, below);
     }
 }
 
@@ -734,7 +1259,8 @@ mod tests {
             report_strains: false,
             keep_shares: false,
             chunk_cutoff: 0.5,
-            ratio_bounds: (0.75, 0.75),
+            sites: None,
+            further_strains: true,
         }
     }
 
@@ -853,8 +1379,8 @@ mod tests {
 
     #[test]
     fn a_genome_whose_fragments_match_it_only_as_a_relative_is_not_reported() {
-        // Strain A is genome 10. Strain B is a relative of genome 11: its reads match genome 11 better than genome 10
-        // but still with errors beyond sequencing error.
+        // Strain A is genome 10. Strain B is a relative of genome 11: its reads match genome 11 better than genome 10,
+        // by one error a read, less than the margin a further strain needs.
         let mut reads = (0..300)
             .map(|i| vec![tiled(1, 10, 0.998, i), tiled(1, 11, 0.990, i)])
             .collect::<Vec<_>>();
@@ -864,13 +1390,12 @@ mod tests {
         let level = GenomeLevel {
             report_strains: true,
             chunk_cutoff: 0.1,
-            ratio_bounds: (0.5, 0.5),
             ..level()
         };
         let result = resolve(&data, &fragments, &species_of, &HashMap::new(), &level);
         let strains = &result.species[&1].strains;
-        // Genome 11 passes the coverage tests but its fragments read about 99.8 % to it: dropped. Strain B's reads
-        // do not match genome 10 at strain-level identity, so they stay with the species instead of going to 10.
+        // Genome 10 is the only row. Strain B's reads do not match genome 10 at strain-level identity, so they stay
+        // with the species instead of going to 10.
         assert_eq!(strains.len(), 1);
         assert_eq!(strains[0].assembly_id, 10);
         assert!(
@@ -879,20 +1404,55 @@ mod tests {
             strains[0].reads
         );
         assert!((strains[0].mean_identity - 0.998).abs() < 1e-9);
-        let kept_by_coverage = result
+        let rows = result
             .diagnostics
             .iter()
-            .filter(|d| d.kept)
             .map(|d| d.assembly_id)
-            .collect::<std::collections::BTreeSet<_>>();
-        assert_eq!(kept_by_coverage, [10, 11].into());
+            .collect::<Vec<_>>();
+        assert_eq!(rows, [10]);
     }
 
     #[test]
-    fn genome_rows_are_measured_against_a_baseline_cut_off_like_them() {
+    fn a_second_strain_whose_reads_fit_it_better_all_along_the_genome_is_reported() {
+        // Strain A is genome 10 (300 reads), strain B genome 11 (100 reads, every third place of A's). Each strain's
+        // reads have three errors more on the other genome, and the reads of both overlap all along genome 10.
+        let mut reads = (0..300)
+            .map(|i| vec![tiled(1, 10, 0.999, i), tiled(1, 11, 0.97, i)])
+            .collect::<Vec<_>>();
+        reads.extend((0..100).map(|i| vec![tiled(1, 11, 0.999, 3 * i), tiled(1, 10, 0.97, 3 * i)]));
+        let data = data(reads);
+        let (fragments, species_of) = fragments(&data);
+        let level = GenomeLevel {
+            report_strains: true,
+            ..level()
+        };
+        let result = resolve(&data, &fragments, &species_of, &HashMap::new(), &level);
+        let strains = &result.species[&1].strains;
+        assert_eq!(
+            strains.iter().map(|s| s.assembly_id).collect::<Vec<_>>(),
+            [10, 11]
+        );
+        assert!(
+            (strains[0].reads - 300.0).abs() < 1e-6,
+            "{}",
+            strains[0].reads
+        );
+        assert!(
+            (strains[1].reads - 100.0).abs() < 1e-6,
+            "{}",
+            strains[1].reads
+        );
+        assert_eq!(result.first_strains, [10].into());
+        // Each strain fits its own genome with the fewest errors: no distance beyond them.
+        assert_eq!(result.explained_ani[&10], 1.0);
+        assert_eq!(result.explained_ani[&11], 1.0);
+    }
+
+    #[test]
+    fn the_best_fit_genome_is_each_species_first_strain() {
         // Species 2, 3 and 4 are exact strains of genomes 20, 30 and 40, with a tail of reads carrying more
         // sequencing errors. Species 1 is a strain related to genome 10: half its reads match it closely, half
-        // poorly. Baseline 0.9981 (all reads), strain-level identity 0.9931, strain baseline 0.999.
+        // poorly. Baseline 0.9981 (all reads).
         let mut reads = Vec::new();
         for (taxid, assembly) in [(2, 20), (3, 30), (4, 40)] {
             reads.extend((0..270).map(|i| vec![tiled(taxid, assembly, 0.999, i)]));
@@ -905,18 +1465,17 @@ mod tests {
         let level = GenomeLevel {
             report_strains: true,
             chunk_cutoff: 0.1,
-            ratio_bounds: (0.5, 0.5),
             ..level()
         };
         let result = resolve(&data, &fragments, &species_of, &HashMap::new(), &level);
         assert!((result.baseline_identity - 0.9981).abs() < 1e-9);
-        assert!((result.strain_baseline_identity - 0.999).abs() < 1e-9);
-        // Genome 10's strain-level fragments read 0.9975: within 0.001 of the all-read baseline, but 0.0015 below
-        // the strain baseline they are comparable with.
-        assert!(result.species[&1].strains.is_empty());
-        for taxid in [2, 3, 4] {
-            assert_eq!(result.species[&taxid].strains.len(), 1, "species {taxid}");
+        // A relative too is reported by its nearest genome.
+        for taxid in [1, 2, 3, 4] {
+            let strains = &result.species[&taxid].strains;
+            assert_eq!(strains.len(), 1, "species {taxid}");
+            assert_eq!(strains[0].assembly_id, 10 * taxid, "species {taxid}");
         }
+        assert_eq!(result.first_strains, [10, 20, 30, 40].into());
     }
 
     #[test]
@@ -932,7 +1491,6 @@ mod tests {
         let mut level = GenomeLevel {
             report_strains: true,
             chunk_cutoff: 0.1,
-            ratio_bounds: (0.5, 0.5),
             ..level()
         };
         level.policy.mode = EvidenceMode::Long;
@@ -958,7 +1516,6 @@ mod tests {
         let level = GenomeLevel {
             report_strains: true,
             chunk_cutoff: 0.1,
-            ratio_bounds: (0.5, 0.5),
             ..level()
         };
         let result = resolve(&data, &fragments, &species_of, &HashMap::new(), &level);

@@ -244,7 +244,7 @@ struct ProfileArgs {
         long = "strain",
         action = ArgAction::SetTrue,
         help_heading = "Analysis mode and resources",
-        help = "Also profile the genomes within each kept species: a genome whose own reads match it at strain-level identity and cover it evenly gets a strain row, named by its strain taxid or accession. The mapper then keeps at least 50 mappings per read or mate, and a saved mapping records strain=true."
+        help = "Also profile the genomes within each kept species: the genome that fits the species' reads best gets a strain row, and up to two further genomes get one where the reads that tell them apart from the strains before them show a second strain. Each row is named by its strain taxid or accession and gives its ANI to the sample's strain. The mapper then keeps at least 50 mappings per read or mate, and a saved mapping records strain=true."
     )]
     strain: bool,
 
@@ -418,7 +418,7 @@ struct ProfileArgs {
         value_name = "RATIO",
         value_parser = parse_nonnegative_float,
         help_heading = "Coverage evidence and filters",
-        help = "Minimum observed/expected genome-breadth ratio (default 0.60 for species, which allows for the uneven base-by-base coverage of amplified libraries, such as those made with PCR-based kits; 0.70 for genomes with --strain)."
+        help = "Minimum observed/expected genome-breadth ratio of a species (default 0.60, which allows for the uneven base-by-base coverage of amplified libraries, such as those made with PCR-based kits)."
     )]
     min_oebr: Option<f64>,
 
@@ -427,7 +427,7 @@ struct ProfileArgs {
         value_name = "RATIO",
         value_parser = parse_nonnegative_float,
         help_heading = "Coverage evidence and filters",
-        help = "Minimum observed/expected chunk-breadth ratio (default 0.75 for short reads, 0.70 for long reads; species and genomes)."
+        help = "Minimum observed/expected chunk-breadth ratio of a species (default 0.75 for short reads, 0.70 for long reads)."
     )]
     min_coebr: Option<f64>,
 

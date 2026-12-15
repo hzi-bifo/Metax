@@ -382,8 +382,8 @@ Options before `--` configure the profiler. Rows without a default have none or 
 | `--chunk-breadth-scale` | `1.0` | Multiply the automatic cutoff (§7.6). |
 | `--by-mapped` | off | Read the automatic cutoff at the mapped reads (§7.6). |
 | `-n, --min-reads` | | Drop a taxon with fewer reads (§7.11). |
-| `--min-oebr` | §7.5 | Lower OEBR bound, for species and genomes. |
-| `--min-coebr` | §7.5 | Lower COEBR bound, for species and genomes. |
+| `--min-oebr` | §7.5 | Lower OEBR bound of a species. |
+| `--min-coebr` | §7.5 | Lower COEBR bound of a species. |
 | `--min-marker-genes` | `3` | Marker genes a marker genome must hit (§7.5). |
 | `--relative-identity-gap` | §7.10 | Identity gap to a deeper species of the genus. |
 | `--no-relative-identity-gap` | off | Turn the relative identity gap off. |
@@ -510,7 +510,8 @@ For an output prefix `sample`, Metax writes:
 - `sample.log`: the run log;
 - `sample.decisions.tsv`: how every judged taxon was decided, with `--save-decisions` (`-k`);
 - `sample.classify.txt.gz`: per-read assignments, with `--save-classification`;
-- `sample.mapping.tsv.gz`: the coordinate mappings, with `--save-mapping`.
+- `sample.mapping.tsv.gz`: the coordinate mappings, with `--save-mapping`;
+- `sample.pileup.tsv`, `sample.alleles.tsv.gz`, `sample.depth.u16.gz` and `sample.depth.tsv`: the reads' base counts, with `--strain` on short reads (§6.5).
 
 With `--host`, the profile and decisions files use the prefix `sample.pathogen`.
 
@@ -552,7 +553,7 @@ Columns, with `NA` where a value does not apply. Numbers have five decimals, and
 | 16 | `mean_identity` | mean identity of the taxon's reads to its best-fit genome (§7.9 says which reads count) |
 | 17 | `estimated_ani` | estimated average nucleotide identity of the sample's strain to that genome, at most 1 (§7.9) |
 
-Every profile has these 17 columns, whatever the reads, the database and the options; only `--host` adds columns. The options and the database change the rows instead: `--strain` adds genome rows of rank `strain` (§7.9), `--estimate-unclassified` adds two fields to the first line, and on a marker-gene or fractional database columns 4, 10 and 11 count as stated above.
+Every profile has these 17 columns, whatever the reads, the database and the options; only `--host` adds columns. The options and the database change the rows instead: `--strain` reports a species on genome rows of rank `strain` instead of a row of its own (§7.9), `--estimate-unclassified` adds two fields to the first line, and on a marker-gene or fractional database columns 4, 10 and 11 count as stated above.
 
 Column 4 counts only the reads on what the index holds of a genome, so read counts depend on genome size, on the share of a genome that a fractional index samples and on whether a genome is represented by marker genes; in a mixed database each row counts by its own genome's kind. Compare taxa by abundance (column 6), which allows for all of these.
 
@@ -572,7 +573,7 @@ With `--host`, three columns follow:
 | 19 | `host_taxids` | host taxids from the pathogen table, `unknown` for an unlisted taxon |
 | 20 | `diseases` | diseases from the pathogen table, `unknown` for an unlisted taxon |
 
-Rows are sorted by the depth of their taxon. A species is followed by its genome rows. Abundance is normalised once over all rows, not per rank, and a row above species does not include the species listed separately.
+Rows are sorted by the depth of their taxon, a species with its genome rows, which follow one another from its first strain. Abundance is normalised once over all rows, not per rank, and a row above species does not include the species listed separately.
 
 ### 6.2 Decisions table
 
@@ -581,7 +582,7 @@ Rows are sorted by the depth of their taxon. A species is followed by its genome
 Row kinds:
 
 - `species`: one row per measured genome of every candidate species. A unit labelled above species has these rows at its rank.
-- `strain` (with `--strain`): one row per genome the genome level considered.
+- `strain` (with `--strain`): one row per strain the genome level found for a species, and one for its best-fit genome when that is not among them.
 - `genus`: one row per kind of read (without a species-level match, or of species not kept) whose reads unique to the genus meet the amount of their evidence model (at least 200 reads on a genome reference, at least 10 genes hit on a marker genome, §7.8), and one for species reported at the genus when no such row holds the evidence of the genus row.
 - `family`, `order`, `class`, `phylum`, `domain`: one row per taxon whose reads meet that amount.
 
@@ -593,7 +594,7 @@ Columns, with `NA` where a value does not apply:
 | `parent_taxid` | the species of a strain, the genus of a species, the family of a genus |
 | `genome` | the genome the row's evidence is measured on |
 | `decided` | `true` on the row the taxon's decision rests on: for a species, the genome it is reported on when kept, otherwise its genome with most reads; for strains, each genome with a row in the profile; for a genus, the row whose evidence the profile shows, otherwise the one with most unique reads; `true` on rows above genus |
-| `reads` | observed reads behind the evidence. A strain row counts all reads resolved to the genome, and a row for species reported at the genus their summed EM reads |
+| `reads` | observed reads behind the evidence. A strain row counts the reads its genome explains (§7.9), and a row for species reported at the genus their summed EM reads |
 | `depth`, `breadth`, `expected_breadth` | coverage on `genome` |
 | `oebr` | observed over expected breadth |
 | `fixed_chunk_breadth`, `flex_chunk_breadth`, `expected_flex_chunk_breadth` | chunk coverage on `genome` |
@@ -605,7 +606,7 @@ Columns, with `NA` where a value does not apply:
 | `second_look_reads` | reads the species would take on the second look (§7.7), whether or not it was then kept |
 | `own_reads` | reads it won that list no kept species, counted for species that reach this step of the own-evidence look (§7.7), `0` for the others |
 | `em_share` | a strain's share of its species' reads in the genome EM |
-| `strain_identity_reads` | a strain's resolved reads at strain-level identity |
+| `strain_identity_reads` | the reads a strain's genome explains at strain-level identity |
 | `window_spread` | share of the genome's windows that the reads of a genus or higher row reach; on a marker genome the windows cut its genes laid end to end, and the share is shown but not tested |
 | `genome_tests` | `passed`, each failed test with its value and bound, or why the row was not tested; a genus row names the kind of read first |
 | `decision` | `kept` when the taxon has rows of its own in the profile, otherwise `removed` |
@@ -636,6 +637,16 @@ S0R0  GCF_000001405.40|NC_000001.11|s:9606|3298430636  1872848  1872998  0.99333
 Mapping columns, eleven for every kind of read: `read_id`; `reference_name`, as in `metax_db.tsv.gz`; `start` and `end`; `identity`; `read_length`; `mapped_bases`; `mate_reference`, where the mate maps (`=` on the same reference, `>` possibly beyond the end of this reference, `*` unmapped, `NA` for a single read, or the mate's reference); `mate`, the mate number (`0`, `1` or `2`); `pair_id`, a pair id local to the read; and `candidate_boundary`, a mask (`0` to `3`) that shows, for single-end and long reads, whether further endpoints may have been omitted by the candidate cap, `0` for pairs. The profiler does not read the mask. Reference, genome, taxonomy and size tables are not copied into the file; they come from the database, whose fingerprint is checked on reuse. The first line records the run: `version`, the layout of the file; `sequencer` and `paired`; `mapper_mode`, the `--mode` the reads were mapped in (§5.2); `strain`, whether the run kept the extra mappings of `--strain` (§7.9); `profiler_identity`, `profiler_mapped_len` and `profiler_fraction`, the read-level gates of the run (§5.2); and `sampled_mean_base_accuracy`, the mean base accuracy measured from the reads' quality scores, `NA` when it was not measured. `--reuse-mapping` profiles with these settings unless the command line sets others; it warns when `--mode` differs, since the saved mappings cannot be made again, and when `--strain` is given for mappings made without it. The second line describes the database: whether it is fractional, its numbers of sequences and genomes, and its fingerprint, which must equal that of the database given with `--reuse-mapping`. The last line counts the input: `total_reads` and `mapped_reads` count every read as sequenced, both mates of a pair separately, unlike the profile, where a read pair counts once; `emitted_records` is the number of mapping rows.
 
 A file without the run and database lines is rejected; a file without the line of column names, as written by earlier releases, is read as well.
+
+### 6.5 Base counts
+
+With `--strain` on short reads, the mapper counts the reads' bases on up to three genomes per species (§7.9) and writes them beside the profile. A later `--reuse-mapping` of `sample.mapping.tsv.gz` reads them from there.
+
+`sample.pileup.tsv` opens with the line `#metax_pileup` `version=2` (tab-separated) and the column names, then summarises each counted genome by kind of position: `genome`, the accession; `species_taxid`; `sampled_reads`, the sampled reads that seed the genome best; `length`; `depth`, the reads with a base there; `off_consensus`, those that show another base than the commonest; `consensus_differs`, `1` when the commonest base is not the genome's; `near_stop`, `1` near a place where at least two reads stop on a run of mismatches (past an insertion or deletion); and `positions`, the number of positions of that kind.
+
+`sample.alleles.tsv.gz` opens with the line `#metax_alleles` `version=1` and the column names, then has one row per position of a counted genome where at least one read shows another base than the genome: `genome`, `species_taxid`, `reference`, `position` (from 0), `genome_base`, `depth`, the reads with `A`, `C`, `G` and `T`, and `near_stop`.
+
+`sample.depth.u16.gz` holds the depth of every position of the counted genomes, one little-endian 16-bit number per position, the reads with a base there (at most 32,767), with the highest bit set near a read stop; `sample.depth.tsv` gives where each reference starts in it (`genome`, `species_taxid`, `reference`, `length`, `offset`). Both gzip files are written as one gzip member per genome; any gzip reader reads them whole.
 
 ## 7. Method
 
@@ -811,18 +822,27 @@ A row's depth is that of its evidence genome; for a genus row, that genome comes
 
 ### 7.9 Genome level (`--strain`)
 
-The reads the second EM gives to a species are shared among its genomes by the same EM, with a tie margin of `0.1 %` of the longest placement for long reads. The genome with the largest share is the species' best-fit genome. If that genome was not measured, the species is reported on its best-fit genome of the species level: columns 7 to 15 then describe that genome and columns 16 and 17 the genome EM's. The mean identity is taken over the reads whose best species match, within the tie margin, is this species, at any identity the mapper reports, and that align to the genome. The species' `estimated_ani` is `1 − 1.6 × (R − mean identity)`, at most 1, where `R`, the identity of reads on their own genome, is the larger of one minus the sample's error rate (§7.3) and the highest mean identity of a species with at least 1,000 such reads. Reads from the most divergent regions of the genome do not map or match another species better, so the reads show only part of the strain's divergence; the factor `1.6` allows for the rest. A species whose own genome is in the database reads close to 1, not always exactly 1. A genome row's `estimated_ani` is its reads' mean identity relative to the median over strain-level reads (below).
+The reads the second EM gives to a species are shared among its genomes by the same EM, with a tie margin of `0.1 %` of the longest placement for long reads. The genome with the largest share is the species' best-fit genome. If that genome was not measured, the species is reported on its best-fit genome of the species level: columns 7 to 15 then describe that genome and columns 16 and 17 the genome EM's. The mean identity is taken over the reads whose best species match, within the tie margin, is this species, at any identity the mapper reports, and that align to the genome. The species' `estimated_ani` is `1 − 1.6 × (R − mean identity)`, at most 1, where `R`, the identity of reads on their own genome, is the larger of one minus the sample's error rate (§7.3) and the highest mean identity of a species with at least 1,000 such reads. Reads from the most divergent regions of the genome do not map or match another species better, so the reads show only part of the strain's divergence; the factor `1.6` allows for the rest. A species whose own genome is in the database reads close to 1, not always exactly 1.
 
-With `--strain`, the mapper keeps at least 50 mappings per read or mate, so that the genomes of a species can be compared, and a genome gets a row of rank `strain` when:
+**Mapping.** With `--strain`, the mapper keeps at least 50 mappings per read or mate, so that the genomes of a species can be compared. When more genomes match a read equally well than it keeps, the genomes are taken in an order drawn from a sample of the reads (up to 50,000 short or 10,000 long reads): first the genome that seeds most sampled reads best, then, setting aside the reads it explains, the genome that seeds most of the remaining reads best, and so on; a second strain of a species thus follows the first directly. The first four genomes of each species in this order keep their best mapping on every read they map to. Long reads are scored alike on genomes that are identical along them, so that one edit more is a real difference, as on short reads; the genome level then ties long reads as short ones, within `0.5` errors.
 
-1. the reads that the genome EM gives to it (posterior of at least `0.9`) and that match it at strain-level identity, the sample's identity to its own genomes less `0.005`, pass the coverage tests: chunk breadth above the cutoff, OEBR from `0.70` to `1.50`, and COEBR from `0.75` (short reads) or `0.70` (long reads) to `1.50`; and
-2. in a second genome EM over the genomes passing step 1, its estimated average nucleotide identity, its reads' mean identity relative to the median over strain-level reads, is at least `0.999`. A genome below it is dropped and this EM runs again over the rest.
+**Base counts.** On short reads the mapper also counts the reads' bases on up to three genomes per species: the genomes that seed most of the sampled reads best, each at least three of them. A base counts when its quality is at least 20. Where the two mates of a pair overlap, the position is counted once, with the mates' base where they agree and not at all where they differ. A read stretch that ends in a run of mismatches (past an insertion or deletion the rest of the read is compared out of frame) is cut back to its first mismatch within its last 50 bases. The counts are written beside the profile (§6.5).
 
-`--min-oebr` and `--min-coebr` set the bounds of this level too. A marker genome never gets a genome row.
+**Species ANI.** A species whose reported genome was counted takes as `estimated_ani` its consensus ANI: the share of positions where the reads' consensus base is the genome's, over the positions that at least three reads cover with at least 80 % of them showing one base (or, with fewer than 10,000 such positions, the positions where two or more reads all show one base). Sequencing errors do not count, since the reads must agree. Positions are weighted by their local depth, the mean over 500 bases on each side: reads from stretches where the strain differs much from the genome often fail the mapper's identity cutoffs, so such stretches have fewer reads, and each class of local depth counts by its positions in the genome (a weight of at most 20). Positions whose local depth is below a quarter of the genome's median depth are left out, mostly stretches the strain lacks. A species whose reported genome was not counted takes the distance of its first strain (below) when it has one; with too few positions, and on long reads, which are not counted, the species keeps the `estimated_ani` above. At the genome level the error rate in `R` allows for its being measured on the reads that match best, which have fewer errors than a read has on average: it is the rate of the Poisson count of errors whose lowest three quarters have the mean measured.
+
+**Strain rows.** Each species with a best-fit genome that is not a marker genome gets genome rows of rank `strain`. A read is explained by a genome when that genome has the fewest errors on it among the species' genomes, alone or tied. A set of genomes' *distance* from the sample is the errors its genomes have beyond the fewest any genome has, per aligned base, over the reads that list one of them; sequencing errors count against every genome alike and cancel.
+
+1. The best-fit genome is the first strain. Genomes are added to it in turn, each the genome that explains most of the reads left, while it explains more than half of them, up to three genomes. If they leave no more reads unexplained than differences of 4 in 100,000 bases would, they are the sample's own strains and the first strain's distance is theirs; otherwise the sample holds a strain that is not in the database, and the first strain's distance is the best-fit genome's alone.
+2. Up to two further strains follow. A read counts for a genome when the genome explains it with at least 2 errors fewer than every strain before it (reads that no strain before it aligns do not count). The genome with most such reads is a further strain when, if base counts exist for the species and it is the first further strain, the *same-base test* finds two strains: at the positions where it differs from the counted genome, the reads' bases fit two strains at least 500 log units better than one, at least 30 % of those positions show both bases, and positions showing both bases appear in at least 70 % of the windows of 10 kb where the fit expects them. Positions in 1-kb windows more than twice the genome's median window depth plus 2, or where the genomes differ at more than 30 bases, are left out: segments imported from other lineages, where reads of related species land. Without base counts, the genome needs at least 20 such reads and more than half of all reads that some genome outside the strains fits that much better; placed on the first strain's genome, its reads must reach at least half of the 10-kb windows they would reach if they fell into each window in proportion to the reads that fit the strains before it better; and where they lie, the reads that fit the strains before it better must be at least half as frequent among the reads that overlap them as everywhere, as two strains present together leave them. A strain that is not in the database and resembles one genome here and another there leaves reads that fit each genome better too, but never both at the same place. A further strain's distance is measured on the reads it fits better than the strains before it and that one of them also aligns.
+3. The reads that match one of the rows' genomes at strain-level identity, the sample's identity to its own genomes (`R`) less `0.005`, are shared among those genomes by a genome EM. A genome with less than `0.1 %` of its species' reads is dropped, and the EM runs again over the rest. Reads of other samples of the same sequencing run reach a few hundredths of a percent of a sample's reads.
+
+On long reads with a mean predicted base accuracy below `0.93`, each species gets its first strain only: sequencing errors hide the few differences of further strains.
+
+A genome row's `estimated_ani` is one less its distance; the first strain's is the consensus ANI when its genome was counted. Its `mean_identity` is that of the reads the genome EM gives it. The decisions table reports each row's coverage, which does not decide it.
 
 A genome row is named by its strain taxid. Without one, it is named `<species name> <accession>` and carries the species' taxid.
 
-The rows of a species are exclusive: a genome row counts each of its reads by the species' share of it times the genome EM's posterior, and the species row keeps the rest. **When genome rows exist and less than one read is left, the species has no row of its own**, and its reads are all in its genome rows.
+The rows of a species are exclusive: a genome row counts each of its reads by the species' share of it times the genome EM's posterior. **A species with genome rows has no row of its own**: the reads its rows do not hold, those that match no reported genome at strain-level identity (genes a strain's genome lacks, its most divergent stretches), go to its rows in proportion to their reads.
 
 ### 7.10 Identity rules on fractional databases
 
@@ -864,7 +884,6 @@ The estimate is taken over the rows of the profile, after every filter; a specie
 | lowest COEBR of a genome that keeps its unit at low abundance | `0.85` |
 | upper bound of OEBR and COEBR | `1.5` |
 | lower OEBR bound of a species | `0.6` |
-| lower OEBR bound of a genome row | `0.7` |
 | lower COEBR bound, short reads | `0.75` |
 | lower COEBR bound, long reads | `0.7` |
 | tie margin, short reads, in errors | `0.5` |
@@ -882,7 +901,6 @@ The estimate is taken over the rows of the profile, after every filter; a specie
 | floor mapped bases of a short read | `50` |
 | floor mapped fraction | `0.6` |
 | strain-level identity margin | `0.005` |
-| lowest estimated identity of a genome row | `0.999` |
 | species needed for the identity margin | `3` |
 | default identity margin | `0.025` |
 | relative identity gap, single-end reads on a fractional database | `0.01` |

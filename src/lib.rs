@@ -158,6 +158,9 @@ const QUALITY_SAMPLE_READS: usize = 10_000;
 const QUALITY_SAMPLE_MAX_BASES: u64 = 250_000_000;
 /// Mean predicted per-base accuracy below which long reads count as noisy.
 pub(crate) const NOISY_LONG_READ_ACCURACY: f64 = 0.95;
+/// Mean predicted per-base accuracy below which long reads get no strain beyond
+/// each species' first (`--strain`): about seven errors in 100 bases.
+const FURTHER_STRAIN_ACCURACY: f64 = 0.93;
 /// Hard lower bound for the self-calibrated long-read identity cutoff.
 const ADAPTIVE_IDENTITY_FLOOR: f64 = 0.84;
 /// Hard lower bound for the short-read identity cutoff set from base accuracy:
@@ -951,6 +954,16 @@ impl MetaxApp {
                 display_guard(relative_identity_gap)
             );
         }
+        let further_strains = !(self.config.sequencer.is_long_read()
+            && sampled_mean_base_accuracy.is_some_and(|accuracy| {
+                accuracy.is_finite() && accuracy < FURTHER_STRAIN_ACCURACY
+            }));
+        if self.config.genome_level && !further_strains {
+            log::info!(
+                target: "PROFILER",
+                "Genome level: long reads with a mean predicted base accuracy below {FURTHER_STRAIN_ACCURACY:.2}; each species is reported on its first genome alone, as sequencing errors hide the differences of further strains.",
+            );
+        }
         Ok(ProfilerConfig {
             genome_level: self.config.genome_level,
             mapper_mappings,
@@ -963,6 +976,7 @@ impl MetaxApp {
             identity,
             identity_check_accuracy,
             noisy_long_reads: noisy_long_reads(self.config.sequencer, sampled_mean_base_accuracy),
+            further_strains,
             mapped_len,
             breadth: self.config.breadth,
             chunk_breadth: self.config.chunk_breadth,

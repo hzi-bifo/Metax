@@ -95,9 +95,11 @@ use crate::profiler::{
 };
 
 mod classify;
+mod consensus;
 mod genomes;
 mod higher;
 mod host;
+mod sites;
 mod tables;
 
 use higher::Lineages;
@@ -159,15 +161,6 @@ const MAX_BREADTH_RATIO: f64 = 1.50;
 const SPECIES_MIN_COEBR_SHORT_READS: f64 = 0.75;
 /// Lower bound of a species' chunk-level breadth ratio (COEBR) for long reads.
 const SPECIES_MIN_COEBR_LONG_READS: f64 = 0.70;
-/// Lower bound of a genome's base-level breadth ratio (OEBR) at the genome
-/// level (`--strain`).
-const GENOME_MIN_OEBR: f64 = 0.70;
-/// Lower bound of a genome's chunk-level breadth ratio (COEBR) at the genome
-/// level, for short reads.
-const GENOME_MIN_COEBR_SHORT_READS: f64 = 0.75;
-/// Lower bound of a genome's chunk-level breadth ratio (COEBR) at the genome
-/// level, for long reads.
-const GENOME_MIN_COEBR_LONG_READS: f64 = 0.70;
 /// Fewest species with best placements for an identity baseline to be taken.
 const MIN_JUDGED_SPECIES: usize = 3;
 /// A species' estimated ANI takes this many times the shortfall of its reads'
@@ -293,7 +286,8 @@ fn profile_levels(profiler: &Profiler, data: MappingData) -> Result<()> {
         .filter(|(_, &rank)| rank != ProfileRank::Species)
         .map(|(&taxid, &rank)| (taxid, rank))
         .collect();
-    let (fragments, unmatched, error_rate) = collect_fragments(&data, policy);
+    let (fragments, unmatched, rates) = collect_fragments(&data, policy, cfg.genome_level);
+    let error_rate = rates.penalty;
     let em = EmSettings {
         penalty: likelihood_em::error_penalty(error_rate),
         max_iterations: cfg.max_em_iterations,
@@ -305,6 +299,9 @@ fn profile_levels(profiler: &Profiler, data: MappingData) -> Result<()> {
         error_rate,
         em.penalty
     );
+    if rates.identity != rates.penalty {
+        log::info!(target: "PROFILER", "Error rate for the identity baseline {:.5}.", rates.identity);
+    }
     let run = Run {
         cfg,
         data: &data,
@@ -329,20 +326,27 @@ fn profile_levels(profiler: &Profiler, data: MappingData) -> Result<()> {
     };
     let kept = run.share_kept(&species);
     let (above, to_credit) = run.place_above_species(&species, &kept, unmatched, even.len());
-    let genome_level = run.genome_level(error_rate);
-    let genome_result = genomes::resolve(
-        &data,
-        &fragments,
-        &kept.species_of(),
-        &labels,
-        &genome_level,
-    );
+    let species_of = kept.species_of();
+    let mut genome_level = run.genome_level(rates.identity);
+    // The reads' bases at the counted genomes of the kept species, for the same-base test of a
+    // further strain ([`sites`]) and the weighted consensus ANI ([`consensus::depth_weighted`]);
+    // short reads only.
+    let mut bases = None;
+    if cfg.genome_level && !run.long_reads {
+        let species = species_of
+            .iter()
+            .flatten()
+            .map(|s| s.0)
+            .collect::<HashSet<u32>>();
+        bases = sites::SiteData::load(cfg, &species).map(Arc::new);
+        genome_level.sites = bases.clone();
+    }
+    let genome_result = genomes::resolve(&data, &fragments, &species_of, &labels, &genome_level);
     log::info!(
         target: "PROFILER",
         "Baseline identity {:.5} (median identity of the species to their best-fit genome); \
-         {:.5} over strain-level matches; reference identity {:.5} (reads on their own genome).",
+         reference identity {:.5} (reads on their own genome).",
         genome_result.baseline_identity,
-        genome_result.strain_baseline_identity,
         genome_result.reference_identity
     );
     let reported = species.reported(&genome_result.species);
@@ -353,6 +357,7 @@ fn profile_levels(profiler: &Profiler, data: MappingData) -> Result<()> {
         (&kept, &genome_result),
         &reported,
         &amounts,
+        bases.as_deref(),
         &mut outcomes,
     );
     let mut blocks = rows.blocks;
@@ -911,11 +916,6 @@ impl Run<'_> {
     /// The settings of the genome level, at the sample's `error_rate`.
     fn genome_level(&self, error_rate: f64) -> genomes::GenomeLevel {
         let cfg = self.cfg;
-        let min_coebr = if self.long_reads {
-            GENOME_MIN_COEBR_LONG_READS
-        } else {
-            GENOME_MIN_COEBR_SHORT_READS
-        };
         genomes::GenomeLevel {
             policy: self.policy,
             error_rate,
@@ -923,10 +923,8 @@ impl Run<'_> {
             report_strains: cfg.genome_level,
             keep_shares: self.keep_shares,
             chunk_cutoff: self.data.min_chunk_breadth,
-            ratio_bounds: (
-                cfg.min_oebr.unwrap_or(GENOME_MIN_OEBR),
-                cfg.min_coebr.unwrap_or(min_coebr),
-            ),
+            sites: None,
+            further_strains: cfg.further_strains,
         }
     }
 
@@ -1052,16 +1050,18 @@ impl Run<'_> {
     /// The rows of the kept species `reported` on their genomes, each followed
     /// by its genomes reported on their own. The rows of a species are
     /// exclusive: a genome row counts each fragment by the species' share of
-    /// it, the species row keeps what no reported genome holds and is left
-    /// out when less than one read is left. A species left out by the identity
-    /// rules has no rows, and one reported at its genus a part of its genus
-    /// row; `outcomes` records both.
+    /// it; a species with genome rows gives them what no reported genome holds
+    /// (when at least one read is left), in proportion to their reads, and has
+    /// no row of its own. A species left out by the identity rules has no rows,
+    /// and one reported at its genus a part of its genus row; `outcomes`
+    /// records both.
     fn species_rows(
         &self,
         species: &SpeciesJudgment,
         (kept, genome_result): (&KeptShares, &genomes::GenomeResult),
         reported: &HashMap<u32, u32>,
         amounts: &SpeciesAmounts,
+        bases: Option<&sites::SiteData>,
         outcomes: &mut HashMap<u32, SpeciesDecision>,
     ) -> SpeciesRows {
         let (data, names, labels) = (self.data, self.names, self.labels);
@@ -1070,6 +1070,24 @@ impl Run<'_> {
             genus_parts: Vec::new(),
             genus_members: Vec::new(),
         };
+        // At the genome level, the consensus ANI of the species whose reported genome the mapper
+        // counted ([`consensus`]).
+        let mut consensus = consensus::ConsensusTable::load(self.cfg).unwrap_or_else(|error| {
+            log::warn!(
+                target: "PROFILER",
+                "Consensus ANI: {error:#}; the estimated ANI stays."
+            );
+            None
+        });
+        // Positions weighted by their local depth.
+        if let (Some(table), Some(bases)) = (consensus.as_mut(), bases) {
+            let weighed = table.weigh(|genome| bases.weighted_consensus(genome));
+            log::info!(
+                target: "PROFILER",
+                "Consensus ANI: positions of {weighed} genomes weighted by their local depth."
+            );
+        }
+        let (mut by_consensus, mut not_counted, mut too_few) = (0usize, 0usize, 0usize);
         for (&taxid, &assembly_id) in reported {
             if amounts.left_out.contains(&taxid) {
                 outcomes
@@ -1107,6 +1125,31 @@ impl Run<'_> {
                     ),
                 )
             });
+            let identity = match consensus
+                .as_ref()
+                .map(|table| table.genome(names.genome(assembly_id)))
+            {
+                None => identity,
+                Some(None) => {
+                    not_counted += 1;
+                    // The distance measured for the genome by the errors beyond the fewest, not
+                    // the identity of its reads.
+                    match genome_result.explained_ani.get(&assembly_id) {
+                        Some(&ani) => (identity.0, ani),
+                        None => identity,
+                    }
+                }
+                Some(Some(genome)) => match genome.ani() {
+                    None => {
+                        too_few += 1;
+                        identity
+                    }
+                    Some(measured) => {
+                        by_consensus += 1;
+                        (identity.0, measured.ani)
+                    }
+                },
+            };
             let rank = unit_rank(labels.get(&taxid).copied());
             let tie_at_genus = species.rescued.get(&taxid) == Some(&true);
             let reported_at_genus = !labels.contains_key(&taxid)
@@ -1141,46 +1184,64 @@ impl Run<'_> {
                 ));
                 continue;
             }
-            let species_row = species_remainder(
+            let remainder = species_remainder(
                 reads,
                 bases,
                 strain_genomes.iter().map(|s| (s.reads, s.bases)),
-            )
-            .map(|(reads, species_bases)| {
-                profile_row(
-                    names.taxon(taxid),
-                    taxid,
-                    rank,
-                    (reads, scale, depth(species_bases)),
-                    coverage,
-                    names.genome_entry(assembly_id),
-                    identity,
-                )
-            });
+            );
+            // A species with strain rows gives the reads its strains do not hold to those
+            // strains, in proportion to their reads, and has no row of its own: those reads are
+            // the species' fragments that match no reported genome at strain-level identity (a
+            // strain's genes its genome lacks, its most divergent stretches), and left on the
+            // species row they would make the strains' abundance read low.
+            let held: f64 = strain_genomes.iter().map(|s| s.reads).sum();
+            let to_strains = held > 0.0;
+            let (left_reads, left_bases) = remainder.filter(|_| to_strains).unwrap_or((0.0, 0.0));
+            let species_row = remainder
+                .filter(|_| !to_strains)
+                .map(|(reads, species_bases)| {
+                    profile_row(
+                        names.taxon(taxid),
+                        taxid,
+                        rank,
+                        (reads, scale, depth(species_bases)),
+                        coverage,
+                        names.genome_entry(assembly_id),
+                        identity,
+                    )
+                });
             let mut strains = Vec::new();
             for strain in strain_genomes {
-                let strain_ani = estimated_ani(
-                    genome_result.strain_baseline_identity,
-                    strain.mean_identity,
-                    1.0,
-                );
+                // The distance the row was decided on: every strain row has one.
+                let mut strain_ani = genome_result.explained_ani[&strain.assembly_id];
+                // The first strain's row takes the consensus ANI where its genome was counted.
+                if genome_result.first_strains.contains(&strain.assembly_id) {
+                    if let Some(measured) = consensus
+                        .as_ref()
+                        .and_then(|table| table.genome(names.genome(strain.assembly_id)))
+                        .and_then(|genome| genome.ani())
+                    {
+                        strain_ani = measured.ani;
+                    }
+                }
                 let (name, strain_taxid) = strain_label(
                     names,
                     data.strain_taxids[strain.assembly_id as usize],
                     taxid,
                     names.genome(strain.assembly_id),
                 );
+                let part = if to_strains { strain.reads / held } else { 0.0 };
                 strains.push(profile_row(
                     name,
                     strain_taxid,
                     "strain",
                     (
-                        strain.reads,
+                        strain.reads + part * left_reads,
                         species
                             .genomes
                             .get(&strain.assembly_id)
                             .map_or(1.0, |g| g.assembly.sampling_scale.max(1.0)),
-                        strain.bases / strain.asm_len.max(1.0),
+                        (strain.bases + part * left_bases) / strain.asm_len.max(1.0),
                     ),
                     &strain.coverage,
                     names.genome_entry(strain.assembly_id),
@@ -1194,6 +1255,13 @@ impl Run<'_> {
                 breadth: coverage.breadth,
                 unit: true,
             });
+        }
+        if consensus.is_some() {
+            log::info!(
+                target: "PROFILER",
+                "Consensus ANI for {by_consensus} species; {not_counted} reported a genome that was not counted (its measured distance where it has one) and {too_few} had fewer than {} positions read twice (the estimated ANI).",
+                consensus::MIN_CONSENSUS_POSITIONS
+            );
         }
         rows
     }
@@ -1251,11 +1319,12 @@ impl Run<'_> {
 }
 
 /// Every fragment with at least one candidate species, and the sample's error
-/// rate.
+/// rates ([`error_rates`]).
 fn collect_fragments(
     data: &MappingData,
     policy: EvidencePolicy,
-) -> (Vec<Fragment>, Vec<usize>, f64) {
+    genome_level: bool,
+) -> (Vec<Fragment>, Vec<usize>, ErrorRates) {
     let reads = (0..data.read_alignments.len()).collect::<Vec<_>>();
     let mut fragments = Vec::with_capacity(reads.len());
     let mut unmatched = Vec::new();
@@ -1274,7 +1343,11 @@ fn collect_fragments(
             None => unmatched.push(read),
         },
     );
-    (fragments, unmatched, error_rate(&mut best_matches))
+    (
+        fragments,
+        unmatched,
+        error_rates(&mut best_matches, genome_level),
+    )
 }
 
 /// Estimated errors of a candidate's placement, counting the bases it aligns
@@ -1402,19 +1475,72 @@ fn share_reads_after(
     shared
 }
 
-/// Errors per aligned base of the fragments' best candidates, over the share
-/// [`ERROR_RATE_SHARE`] that match best: the sample's sequencing error rate,
-/// little affected by reads from relatives of the database genomes.
-fn error_rate(best_matches: &mut [(f32, f32)]) -> f64 {
+/// The sample's error rates: `penalty` sets the EM's error penalty (and with it
+/// which candidates a read keeps); `identity` is the floor of the reference
+/// identity at the genome level.
+#[derive(Clone, Copy, Debug)]
+struct ErrorRates {
+    penalty: f64,
+    identity: f64,
+}
+
+/// The sample's error rates, from the errors per aligned base of the fragments' best
+/// candidates over the share [`ERROR_RATE_SHARE`] that match best, which reads from
+/// relatives of the database genomes affect little. That rate is the penalty. Those
+/// fragments have fewer errors than a fragment has on average, so their rate is below the
+/// sample's, and every identity measured against it looks like divergence: at the genome
+/// level the identity floor is the rate of the Poisson count whose lowest share has the
+/// mean seen. The penalty keeps the measured rate, which keeps low-abundance taxa.
+fn error_rates(best_matches: &mut [(f32, f32)], genome_level: bool) -> ErrorRates {
     best_matches.par_sort_by(|a, b| (a.0 / a.1.max(1.0)).total_cmp(&(b.0 / b.1.max(1.0))));
     let kept = &best_matches[..(best_matches.len() as f64 * ERROR_RATE_SHARE).ceil() as usize];
     let errors: f64 = kept.iter().map(|m| f64::from(m.0)).sum();
     let bases: f64 = kept.iter().map(|m| f64::from(m.1)).sum();
-    if bases > 0.0 {
-        errors / bases
-    } else {
-        0.01
+    if bases <= 0.0 {
+        return ErrorRates {
+            penalty: 0.01,
+            identity: 0.01,
+        };
     }
+    let penalty = errors / bases;
+    let identity = if genome_level {
+        let per_fragment = bases / kept.len() as f64;
+        poisson_mean_of_lowest_share(errors / kept.len() as f64, ERROR_RATE_SHARE) / per_fragment
+    } else {
+        penalty
+    };
+    ErrorRates { penalty, identity }
+}
+
+/// Mean of the Poisson count whose lowest `share` of draws has the mean `lowest`.
+fn poisson_mean_of_lowest_share(lowest: f64, share: f64) -> f64 {
+    // Mean of the lowest `share` of the draws of a Poisson count of mean `mean`.
+    let mean_of_lowest = |mean: f64| {
+        if mean > 100.0 {
+            // Normal with the variance of its mean; the factor is the normal density at the
+            // `share` quantile over `share`, for the share 0.75 that the profiler uses.
+            debug_assert!((share - 0.75).abs() < 1e-9);
+            return mean - 0.423_70 * mean.sqrt();
+        }
+        let (mut probability, mut below, mut sum, mut count) = ((-mean).exp(), 0.0, 0.0, 0.0);
+        while below + probability < share && count < 10_000.0 {
+            below += probability;
+            sum += count * probability;
+            count += 1.0;
+            probability *= mean / count;
+        }
+        (sum + count * (share - below)) / share
+    };
+    let (mut low, mut high) = (lowest, 4.0 * lowest + 8.0);
+    for _ in 0..60 {
+        let middle = 0.5 * (low + high);
+        if mean_of_lowest(middle) < lowest {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    0.5 * (low + high)
 }
 
 fn add_placement(
@@ -2640,7 +2766,7 @@ fn within(ratio: f64, lower: f64) -> bool {
 
 /// The reads and bases of a species that its reported genomes, given as
 /// `(reads, bases)`, do not hold; `None` when genomes are reported and less
-/// than one read is left, so the species gets no row of its own.
+/// than one read is left.
 fn species_remainder(
     reads: f64,
     bases: f64,
@@ -2657,8 +2783,8 @@ fn species_remainder(
 }
 
 /// The rows of one taxon: a unit's row (a species row, or the row of a taxon
-/// its references are labelled with; none when every read is in a genome
-/// row) with its genome rows, or a row above species; with the taxon's
+/// its references are labelled with; none when it has genome rows) with its
+/// genome rows, or a row above species; with the taxon's
 /// breadth (a unit's on the genome it is reported on, which its row shows).
 struct TaxonBlock {
     taxid: u32,
@@ -3406,13 +3532,13 @@ mod tests {
     }
 
     #[test]
-    fn species_rows_keep_what_their_genome_rows_do_not_hold() {
+    fn the_remainder_is_what_the_genome_rows_do_not_hold() {
         // No genome reported: the species row keeps everything.
         assert_eq!(
             species_remainder(100.0, 15_000.0, std::iter::empty()),
             Some((100.0, 15_000.0))
         );
-        // Two genomes hold most reads: the species row keeps the rest.
+        // Two genomes hold most reads: the rest is left.
         assert_eq!(
             species_remainder(
                 100.0,
@@ -3421,7 +3547,7 @@ mod tests {
             ),
             Some((10.0, 1_500.0))
         );
-        // Less than one read left: no species row.
+        // Less than one read left: nothing.
         assert_eq!(
             species_remainder(100.0, 15_000.0, [(99.6, 14_940.0)].into_iter()),
             None

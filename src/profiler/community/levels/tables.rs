@@ -43,11 +43,13 @@
 //!   `true`;
 //! - `reads`: observed reads behind the evidence, a read pair counting once:
 //!   species rows: reads resolved to the species and placed on the genome;
-//!   strain rows: reads the genome EM resolves to the genome; genus and higher
-//!   rows: the fragments placed on the genome (for species reported at the
-//!   genus, their reads);
+//!   strain rows: reads the genome explains, that is, has the fewest errors
+//!   on, alone or tied; genus and higher rows: the fragments placed on the
+//!   genome (for species reported at the genus, their reads);
 //! - `depth` to `chunk_pvalue`: the coverage on `genome` and the chunk-breadth
-//!   cutoff of the tests (as in the profile; ratios to four decimals);
+//!   cutoff of the tests (as in the profile; ratios to four decimals); on
+//!   strain rows from the reads of `strain_identity_reads`, shown but not
+//!   tested;
 //! - `candidate_reads`, `won_reads`: reads whose read group in the first EM
 //!   lists the species (candidates within the EM's likelihood cutoff of the
 //!   best) and those resolved to it; genus rows: reads of the kind whose tie set lists the
@@ -55,7 +57,8 @@
 //!   taxon; `second_look_reads`: reads the species took on the second look;
 //!   `own_reads`: reads it won that no kept species lists;
 //! - `em_share`, `strain_identity_reads`: a strain's share of its species' reads
-//!   in the genome EM, and its resolved reads at strain-level identity;
+//!   in the genome EM, and the reads it explains that match it at strain-level
+//!   identity;
 //! - `window_spread`: share of the genome's windows that the reads of a genus
 //!   or higher row reach; on a marker genome the windows cut its genes laid
 //!   end to end, and the share is shown but not tested;
@@ -85,7 +88,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 
-use super::genomes::{SpeciesGenomes, StrainDiagnostic};
+use super::genomes::{SpeciesGenomes, StrainDiagnostic, SEPARABLE_MIN_SHARE};
 use super::higher::{
     self, GenusCandidate, HigherLevels, HigherRow, Lineages, Rank, TaxonCandidate,
 };
@@ -825,8 +828,12 @@ impl Decisions<'_> {
             let (genome_tests, reason) = if strain_row.is_some() {
                 (
                     "passed".to_string(),
-                    "same strain: its reads match it within sequencing error and cover it evenly"
-                        .to_string(),
+                    if row.best_fit {
+                        "first strain: the species' best-fit genome, at its measured distance"
+                    } else {
+                        "further strain: the reads that tell it from the strains before it show it"
+                    }
+                    .to_string(),
                 )
             } else if passed {
                 (
@@ -845,17 +852,18 @@ impl Decisions<'_> {
                         }
                     },
                 )
-            } else if row.kept {
+            } else if let Some((of_reads, depth)) = row.below_floor {
                 (
-                    "failed identity: its reads do not match it within sequencing error"
-                        .to_string(),
-                    "relative only: its reads match it as a relative's, not its own strain's"
-                        .to_string(),
-                )
-            } else if let Some(coverage) = &row.coverage {
-                (
-                    tests_in_words(&coverage_failures(&level.tests, coverage)),
-                    "coverage failed: its reads at strain-level identity do not cover it evenly enough".to_string(),
+                    format!(
+                        "failed floor: share {:.3}% < {:.3}%",
+                        100.0 * of_reads,
+                        100.0 * SEPARABLE_MIN_SHARE
+                    ),
+                    format!(
+                        "below the minimum share ({:.3}% of its species' reads, depth \
+                         {depth:.4}): its reads stay with the species",
+                        100.0 * of_reads
+                    ),
                 )
             } else if row.resolved > 0 && row.gated == 0 {
                 (
@@ -864,8 +872,8 @@ impl Decisions<'_> {
                 )
             } else {
                 (
-                    "not measured: no read resolves to it".to_string(),
-                    "not measured: no read resolves to it at strain-level identity".to_string(),
+                    "not measured: no read explains it".to_string(),
+                    "not measured: no read explains it at strain-level identity".to_string(),
                 )
             };
             let reported_as = if strain_row.is_some() {
@@ -1374,7 +1382,7 @@ mod tests {
         );
         outcomes.insert(2, SpeciesDecision::AtGenusTie);
         let diagnostic =
-            |taxid, assembly_id, best_fit, em_share, coverage, kept, gated| StrainDiagnostic {
+            |taxid, assembly_id, best_fit, em_share, coverage, gated| StrainDiagnostic {
                 taxid,
                 assembly_id,
                 best_fit,
@@ -1382,13 +1390,13 @@ mod tests {
                 resolved: 5,
                 gated,
                 coverage,
-                kept,
+                below_floor: None,
             };
         let measured = Some(coverage(0.9, 1.0));
         let diagnostics = vec![
-            diagnostic(4, 41, false, 0.1, None, false, 0),
-            diagnostic(4, 40, true, 0.9, measured, true, 5),
-            diagnostic(1, 10, true, 1.0, measured, true, 5),
+            diagnostic(4, 41, false, 0.1, None, 0),
+            diagnostic(4, 40, true, 0.9, measured, 5),
+            diagnostic(1, 10, true, 1.0, measured, 5),
         ];
         let strain = |assembly_id| StrainGenome {
             assembly_id,
@@ -1856,7 +1864,7 @@ mod tests {
                 "GCF_10",
                 "true",
                 "kept",
-                "same strain: its reads match it within sequencing error and cover it evenly",
+                "first strain: the species' best-fit genome, at its measured distance",
                 "30.00000",
             ],
             [
@@ -1866,7 +1874,7 @@ mod tests {
                 "GCF_40",
                 "true",
                 "kept",
-                "same strain: its reads match it within sequencing error and cover it evenly",
+                "first strain: the species' best-fit genome, at its measured distance",
                 "8.00000",
             ],
             [
