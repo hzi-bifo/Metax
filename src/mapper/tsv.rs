@@ -1404,6 +1404,7 @@ mod tests {
             pair_id: 0,
             candidate_groups: metam::mapper::ReferenceCandidateGroups::new(1, 1),
             candidate_boundary: CandidateBoundary::COMPLETE,
+            tie_rank: 0,
         }
     }
 

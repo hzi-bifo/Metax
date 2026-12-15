@@ -8,10 +8,13 @@ use flate2::read::MultiGzDecoder;
 
 use crate::sequence::normalize_base;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Record {
     pub id: String,
     pub seq: Vec<u8>,
+    /// The base qualities as the FASTQ file gives them (Phred + 33), one per base of `seq`;
+    /// empty for FASTA.
+    pub qual: Vec<u8>,
 }
 
 #[derive(Clone, Debug)]
@@ -89,6 +92,16 @@ impl SequenceReader {
         }
     }
 
+    /// Pass over the next record of those [`next_record`](Self::next_record) reads, `false` at
+    /// the end of the input. A FASTQ record is passed over as its four lines, without building or
+    /// checking it; a FASTA record is read and dropped.
+    pub fn skip_record(&mut self) -> Result<bool> {
+        match &mut self.inner {
+            ReaderKind::Fasta(reader) => Ok(reader.next_record()?.is_some()),
+            ReaderKind::Fastq(reader) => reader.skip_record(),
+        }
+    }
+
     pub fn read_batch(&mut self, batch_size: usize) -> Result<Vec<Record>> {
         let mut batch = Vec::with_capacity(batch_size);
         for _ in 0..batch_size {
@@ -163,7 +176,11 @@ impl FastaReader {
         if id.is_empty() {
             bail!("FASTA record has an empty ID");
         }
-        Ok(Some(Record { id, seq }))
+        Ok(Some(Record {
+            id,
+            seq,
+            qual: Vec::new(),
+        }))
     }
 }
 
@@ -174,6 +191,19 @@ pub struct FastqReader {
 impl FastqReader {
     pub fn new(reader: Box<dyn BufRead + Send>) -> Self {
         Self { reader }
+    }
+
+    /// [`SequenceReader::skip_record`] of a FASTQ file.
+    pub fn skip_record(&mut self) -> Result<bool> {
+        if self.reader.skip_until(b'\n')? == 0 {
+            return Ok(false);
+        }
+        for _ in 0..3 {
+            if self.reader.skip_until(b'\n')? == 0 {
+                bail!("truncated FASTQ record at the end of the input");
+            }
+        }
+        Ok(true)
     }
 
     pub fn next_record(&mut self) -> Result<Option<Record>> {
@@ -206,7 +236,8 @@ impl FastqReader {
             .filter(|b| !b.is_ascii_whitespace())
             .map(normalize_base)
             .collect::<Vec<_>>();
-        let qual_len = qual.trim_ascii_end().len();
+        let qual = qual.trim_ascii_end().as_bytes().to_vec();
+        let qual_len = qual.len();
         if seq.len() != qual_len {
             bail!(
                 "FASTQ record {} has {} bases but {} quality values",
@@ -218,6 +249,7 @@ impl FastqReader {
         Ok(Some(Record {
             id: parse_id(&name[1..]),
             seq,
+            qual,
         }))
     }
 }
@@ -335,6 +367,16 @@ mod tests {
     fn accuracy(fastq: &str, max_reads: usize) -> Option<f64> {
         mean_base_accuracy_from_reader(&mut Cursor::new(fastq.as_bytes()), max_reads, u64::MAX)
             .expect("scan of well-formed input should not error")
+    }
+
+    #[test]
+    fn fastq_records_keep_their_qualities_and_fasta_records_have_none() {
+        let mut fastq = FastqReader::new(Box::new(Cursor::new(b"@r1 x\nACGT\n+\nI#5I\n".to_vec())));
+        let record = fastq.next_record().unwrap().unwrap();
+        assert_eq!(record.seq, b"ACGT");
+        assert_eq!(record.qual, b"I#5I");
+        let mut fasta = FastaReader::new(Box::new(Cursor::new(b">r1\nACGT\n".to_vec())));
+        assert!(fasta.next_record().unwrap().unwrap().qual.is_empty());
     }
 
     #[test]

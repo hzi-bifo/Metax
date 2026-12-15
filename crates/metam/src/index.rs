@@ -930,6 +930,29 @@ struct MappedMask<'a> {
 }
 
 impl MappedMask<'_> {
+    /// The number of ambiguous positions of a reference of `len` bases, counted by block.
+    fn count(&self, len: u64) -> usize {
+        self.entries
+            .chunks_exact(4)
+            .enumerate()
+            .map(
+                |(block, entry)| match u32::from_le_bytes(entry.try_into().expect("four bytes")) {
+                    MASK_BLOCK_CLEAR => 0,
+                    MASK_BLOCK_AMBIGUOUS => (len - (block * MASK_BLOCK_BASES) as u64)
+                        .min(MASK_BLOCK_BASES as u64)
+                        as usize,
+                    stored => {
+                        let start = (stored as usize - 1) * MASK_BLOCK_BYTES;
+                        self.blocks[start..start + MASK_BLOCK_BYTES]
+                            .iter()
+                            .map(|byte| byte.count_ones() as usize)
+                            .sum()
+                    }
+                },
+            )
+            .sum()
+    }
+
     #[inline]
     fn is_ambiguous(&self, pos: usize) -> bool {
         let entry = pos / MASK_BLOCK_BASES * 4;
@@ -1152,6 +1175,14 @@ impl ReferenceView<'_> {
         match self {
             Self::Owned(reference) => reference.code_at(pos),
             Self::Mapped(reference) => reference.code_at(pos),
+        }
+    }
+
+    /// The positions where [`Self::code_at`] gives no base, counted without visiting each.
+    pub fn ambiguous_bases(&self) -> usize {
+        match self {
+            Self::Owned(reference) => reference.ambiguous.count_set(),
+            Self::Mapped(reference) => reference.mask.count(reference.len),
         }
     }
 }
@@ -4836,6 +4867,11 @@ mod tests {
                 assert_eq!(found.base_at(pos), expected.base_at(pos));
                 assert_eq!(found.code_at(pos), expected.code_at(pos));
             }
+            let ambiguous = (0..expected.len())
+                .filter(|&pos| expected.code_at(pos).is_none())
+                .count();
+            assert_eq!(ReferenceView::Owned(expected).ambiguous_bases(), ambiguous);
+            assert_eq!(ReferenceView::Mapped(found).ambiguous_bases(), ambiguous);
         }
     }
 
@@ -5107,6 +5143,7 @@ mod tests {
                 Reference::from_record(&Record {
                     id: format!("ref-{i}"),
                     seq,
+                    qual: Vec::new(),
                 })
             })
             .collect();
@@ -5127,6 +5164,7 @@ mod tests {
         let record = Record {
             id: "r".to_string(),
             seq: b"ACGTNNACGTNacgtNNNNTTTTGGGGCCCCAAAAN".to_vec(),
+            qual: Vec::new(),
         };
         let reference = Reference::from_record(&record);
         assert!(reference.sequence().contains(&b'N'));

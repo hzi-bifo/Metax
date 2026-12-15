@@ -99,6 +99,14 @@ impl BitMask {
             .unwrap_or(false)
     }
 
+    /// The number of positions set.
+    pub fn count_set(&self) -> usize {
+        self.bits
+            .iter()
+            .map(|byte| byte.count_ones() as usize)
+            .sum()
+    }
+
     pub fn byte_len(&self) -> usize {
         self.bits.len()
     }

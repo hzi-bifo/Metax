@@ -20,6 +20,21 @@ pub struct RuntimeIndex {
     reference_candidate_groups: Option<Box<[ReferenceCandidateGroups]>>,
     reference_kinds: Option<Box<[ReferenceKind]>>,
     has_marker_genes: bool,
+    /// Per reference, the rank of its genome in the sample's tie order
+    /// ([`RuntimeIndex::set_terminal_group_tie_ranks`]); without one, equally
+    /// good candidates keep reference order.
+    reference_tie_ranks: Option<Box<[u32]>>,
+    /// Per reference: its genome is one of the sample's leading genomes of its species.
+    reference_leading: Option<Box<[bool]>>,
+    /// Per reference: the counted genome it belongs to, or [`NOT_COUNTED`] when the run does
+    /// not count its bases ([`RuntimeIndex::set_pileup_references`]).
+    reference_pileup: Option<Box<[u32]>>,
+    /// Bases before a stop in which a counted stretch is cut back to its first mismatch (0: not
+    /// cut; [`RuntimeIndex::set_pileup_stop_trim`]).
+    pileup_stop_trim: u32,
+    /// Read bases below this quality are not counted (0: all are;
+    /// [`RuntimeIndex::set_pileup_min_base_quality`]).
+    pileup_min_base_quality: u8,
 }
 
 /// What a reference sequence is, for what may lie beyond its ends.
@@ -59,7 +74,141 @@ impl RuntimeIndex {
             reference_candidate_groups: None,
             reference_kinds: None,
             has_marker_genes: false,
+            reference_tie_ranks: None,
+            reference_leading: None,
+            reference_pileup: None,
+            pileup_stop_trim: 0,
+            pileup_min_base_quality: 0,
         }
+    }
+
+    /// Count the bases of reads on these references (one or a few genomes per species): every
+    /// read placed without gaps on one of them adds its stretch and the bases that differ there
+    /// to the mapping workspace's [`PileupBuffer`], once for each counted genome of its species.
+    /// `counted` has one entry per reference: the counted genome it belongs to, or
+    /// [`NOT_COUNTED`].
+    pub fn set_pileup_references(&mut self, counted: Vec<u32>) -> Result<()> {
+        if counted.len() != self.index.reference_count() {
+            bail!(
+                "pileup references cover {} sequences, but the index has {}",
+                counted.len(),
+                self.index.reference_count()
+            );
+        }
+        if self.reference_candidate_groups.is_none() {
+            bail!("pileup references need the reference candidate groups");
+        }
+        self.reference_pileup = Some(counted.into_boxed_slice());
+        Ok(())
+    }
+
+    /// Cut a counted stretch that stopped on a mismatch run back to before its first mismatch
+    /// in the last `window` bases before the stop (on the left: after its last mismatch in the
+    /// first `window`): past an insertion or deletion the read is compared out of frame up to
+    /// the stop, and the first mismatch is, most often, the indel. The read's other bases still
+    /// count. 0 cuts nothing.
+    pub fn set_pileup_stop_trim(&mut self, window: u32) {
+        self.pileup_stop_trim = window;
+    }
+
+    /// Count a read base only when its quality (Phred) is at least `quality`: a base below it
+    /// is not read, as a base other than A, C, G or T, whether or not it agrees with the
+    /// reference: a sequencing run's systematic errors tend to sit on low-quality bases. Reads
+    /// mapped without qualities ([`map_read_with_workspace`]) count every base. 0 counts all.
+    pub fn set_pileup_min_base_quality(&mut self, quality: u8) {
+        self.pileup_min_base_quality = quality;
+    }
+
+    /// Whether the run counts the bases of reads on any reference.
+    #[inline]
+    pub fn counts_pileup(&self) -> bool {
+        self.reference_pileup.is_some()
+    }
+
+    /// The counted genome of a reference, if the run counts its bases.
+    #[inline]
+    fn counted_genome(&self, ref_id: u32) -> Option<u32> {
+        self.reference_pileup
+            .as_deref()
+            .map(|counted| counted[ref_id as usize])
+            .filter(|&genome| genome != NOT_COUNTED)
+    }
+
+    /// Number of most-specific candidate endpoints (genomes at the genome
+    /// level): one more than the largest endpoint id.
+    pub fn terminal_group_count(&self) -> usize {
+        self.reference_candidate_groups
+            .as_deref()
+            .and_then(|groups| groups.iter().map(|g| g.terminal_taxon).max())
+            .map_or(0, |max| max as usize + 1)
+    }
+
+    /// Install the order in which equally good candidates are kept: `ranks`
+    /// gives each most-specific endpoint (genome) its rank, lowest first.
+    /// When more genomes match a read equally well than the mapper keeps, it
+    /// keeps those of lowest rank, so the rank must come from the sample (see
+    /// [`best_seeded_groups`]) and not from the order of the index, which
+    /// would hide the same genomes on every such read.
+    pub fn set_terminal_group_tie_ranks(&mut self, ranks: &[u32]) -> Result<()> {
+        let Some(groups) = self.reference_candidate_groups.as_deref() else {
+            bail!("tie ranks need the reference candidate groups");
+        };
+        let mut by_reference = Vec::with_capacity(groups.len());
+        for group in groups {
+            let Some(&rank) = ranks.get(group.terminal_taxon as usize) else {
+                bail!(
+                    "tie ranks cover {} endpoints, but endpoint {} exists",
+                    ranks.len(),
+                    group.terminal_taxon
+                );
+            };
+            by_reference.push(rank);
+        }
+        // The first [`LEADING_GENOMES`] genomes of every species in this order are the sample's
+        // leading genomes of the species.
+        let mut of_species: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
+        for group in groups {
+            of_species
+                .entry(group.profile_taxon)
+                .or_default()
+                .push((ranks[group.terminal_taxon as usize], group.terminal_taxon));
+        }
+        let mut leading = vec![false; ranks.len()];
+        for genomes in of_species.values_mut() {
+            genomes.sort_unstable();
+            genomes.dedup();
+            for &(_, genome) in genomes.iter().take(LEADING_GENOMES) {
+                leading[genome as usize] = true;
+            }
+        }
+        self.reference_leading = Some(
+            groups
+                .iter()
+                .map(|group| leading[group.terminal_taxon as usize])
+                .collect(),
+        );
+        self.reference_tie_ranks = Some(by_reference.into_boxed_slice());
+        Ok(())
+    }
+
+    /// Whether the reference belongs to one of the sample's leading genomes of its species.
+    #[inline]
+    fn reference_is_leading(&self, ref_id: u32) -> bool {
+        self.reference_leading
+            .as_deref()
+            .is_some_and(|leading| leading[ref_id as usize])
+    }
+
+    #[inline]
+    fn has_tie_ranks(&self) -> bool {
+        self.reference_tie_ranks.is_some()
+    }
+
+    #[inline]
+    fn reference_tie_rank(&self, ref_id: u32) -> u32 {
+        self.reference_tie_ranks
+            .as_deref()
+            .map_or(0, |ranks| ranks[ref_id as usize])
     }
 
     /// Install caller-provided taxonomic grouping for bounded candidate
@@ -109,7 +258,8 @@ impl RuntimeIndex {
         self.index.header()
     }
 
-    fn reference(&self, ref_id: u32) -> ReferenceView<'_> {
+    /// The sequence of reference `ref_id`.
+    pub fn reference(&self, ref_id: u32) -> ReferenceView<'_> {
         self.index.reference(ref_id)
     }
 
@@ -261,6 +411,9 @@ pub struct Mapping {
     /// Taxonomic candidate levels that may be incomplete after configured
     /// evaluation/output limits.
     pub candidate_boundary: CandidateBoundary,
+    /// Rank of the reference's genome in the sample's tie order; zero without
+    /// one. Orders equally good mappings before the reference id does.
+    pub tie_rank: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -300,6 +453,9 @@ pub struct MapParams {
     pub query_seed_stride: usize,
     pub long_read_rescue: bool,
     pub long_read_rescue_limit: Option<usize>,
+    /// Score the near-best mappings of a long read on the same part of the read
+    /// (`level_long_read_mappings`), so that genomes compare alike (genome level).
+    pub level_long_reads: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -314,6 +470,8 @@ pub struct MapProfile {
     pub candidates_before_filtering: u64,
     pub candidates_after_filtering: u64,
     pub identity_comparisons: u64,
+    /// Identity comparisons answered from the read's memo (equal read part and window).
+    pub identity_reused: u64,
     pub elapsed_seconds: f64,
     pub reads_per_second: f64,
 }
@@ -329,6 +487,75 @@ pub struct MappingWorkspace {
     edit_distance: EditDistanceWorkspace,
     candidate_selection: CandidateSelectionWorkspace,
     mate_rescue: MateRescueWorkspace,
+    pileup: PileupBuffer,
+    /// Per counted genome, its place among the read's counted candidates while
+    /// [`counted_candidates`] chooses them ([`NO_PLACE`] between reads).
+    counted_places: Vec<u32>,
+}
+
+impl MappingWorkspace {
+    /// The pileup of the reads mapped since the last call, which empties it.
+    pub fn take_pileup(&mut self) -> PileupBuffer {
+        std::mem::take(&mut self.pileup)
+    }
+
+    /// Number of stretches in the pileup so far.
+    pub fn pileup_stretches(&self) -> usize {
+        self.pileup.stretches.len()
+    }
+}
+
+/// Where a read lies, without gaps, on a reference whose bases the run counts
+/// ([`RuntimeIndex::set_pileup_references`]): `len` positions from `ref_start`, each read once.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PileupStretch {
+    pub ref_id: u32,
+    pub ref_start: u32,
+    pub len: u32,
+    /// End of this stretch's entries in [`PileupBuffer::differences`]; they begin where the
+    /// previous stretch's end.
+    pub differences_end: u32,
+}
+
+/// Where a read's stretch on a counted reference stopped on a run of mismatches rather than at
+/// the end of the read or of the reference: most often an insertion or deletion, past which the
+/// ungapped extension reads the bases out of frame for a few positions before the run.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PileupStop {
+    pub ref_id: u32,
+    /// The stretch's first position (`right` false: the read went on to the left) or the
+    /// position after its last (`right` true).
+    pub position: u32,
+    pub right: bool,
+}
+
+/// The stretches of reads on counted references, and the read bases that differ from the
+/// reference there: `(reference position, read base code)`, the code [`PILEUP_NO_BASE`] where
+/// the read has no A, C, G or T or its base is below the quality cutoff (the position is then
+/// not read). Where the reference has no base nothing is recorded: the position is not read.
+/// `stops` lists where stretches stopped on a mismatch run, those of reads that the identity or
+/// mapped-fraction cutoffs leave out included.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PileupBuffer {
+    pub stretches: Vec<PileupStretch>,
+    pub differences: Vec<(u32, u8)>,
+    pub stops: Vec<PileupStop>,
+}
+
+impl PileupBuffer {
+    pub fn is_empty(&self) -> bool {
+        self.stretches.is_empty() && self.stops.is_empty()
+    }
+
+    /// The differences of stretch `i`.
+    pub fn differences_of(&self, i: usize) -> &[(u32, u8)] {
+        let start = if i == 0 {
+            0
+        } else {
+            self.stretches[i - 1].differences_end as usize
+        };
+        &self.differences[start..self.stretches[i].differences_end as usize]
+    }
 }
 
 type FastU32Set = HashSet<u32, BuildHasherDefault<FastHasher>>;
@@ -368,6 +595,114 @@ struct EditDistanceWorkspace {
     peq: [Vec<u64>; 5],
     positive: Vec<u64>,
     negative: Vec<u64>,
+    /// Long-read identities already computed for the current read.
+    memo: IdentityMemo,
+    /// The vertical deltas of [`banded_pass_lanes`], by block and lane.
+    lane_positive: Vec<[u64; LANES]>,
+    /// The query masks by block, then code (`peq` turned around), for the lanes.
+    lane_peq: Vec<[u64; 8]>,
+    lane_negative: Vec<[u64; LANES]>,
+}
+
+/// Long-read identities computed for the current read, by the exact read codes and the exact
+/// reference codes they were computed on.
+///
+/// In a database of near-identical genomes (strains of one species) most of a read's candidates
+/// on different genomes lie on windows that are letter for letter the same; their identities are
+/// then the same and need computing once. Exact: a result is reused only when every read code
+/// and every reference code are equal, and the identity functions read nothing but these.
+/// Cleared for every read in [`select_mappings`], which bounds its size.
+#[derive(Default)]
+struct IdentityMemo {
+    entries: Vec<MemoEntry>,
+    used: usize,
+    window: Vec<u8>,
+    hits: u64,
+    /// Edits per base of the read's last global distance: where the next band starts.
+    rate: Option<f64>,
+}
+
+#[derive(Default)]
+struct MemoEntry {
+    kind: u8,
+    hash: u64,
+    query: Vec<u8>,
+    codes: Vec<u8>,
+    identity: Option<Identity>,
+    infix: (usize, usize),
+    /// Computed ahead ([`prefetch_global_identities`]) and not yet asked for: its first use is
+    /// not counted as a reuse.
+    fresh: bool,
+}
+
+const MEMO_GLOBAL: u8 = 0;
+const MEMO_INFIX: u8 = 1;
+
+impl IdentityMemo {
+    fn clear(&mut self) {
+        self.used = 0;
+        self.rate = None;
+    }
+
+    /// Load the reference codes of `start..end` (ambiguous bases as `other`); the hash of
+    /// them and of `query`.
+    fn load(
+        &mut self,
+        reference: &ReferenceView<'_>,
+        start: usize,
+        end: usize,
+        other: u8,
+        query: &[u8],
+    ) -> u64 {
+        self.window.clear();
+        self.window
+            .extend((start..end).map(|pos| reference.code_at(pos).unwrap_or(other)));
+        let hash = Self::hash(
+            0x9E37_79B9_7F4A_7C15 ^ self.window.len() as u64,
+            &self.window,
+        );
+        Self::hash(hash ^ query.len() as u64, query)
+    }
+
+    fn hash(mut hash: u64, codes: &[u8]) -> u64 {
+        for chunk in codes.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            hash = (hash ^ u64::from_le_bytes(word)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            hash ^= hash >> 31;
+        }
+        hash
+    }
+
+    /// The position of the entry computed (or to be computed) on `query` and the loaded window.
+    fn find_index(&self, kind: u8, query: &[u8], hash: u64) -> Option<usize> {
+        self.entries[..self.used].iter().position(|e| {
+            e.kind == kind && e.hash == hash && e.codes == self.window && e.query == query
+        })
+    }
+
+    /// A new entry for `query` and the loaded window, by its position.
+    fn store_index(&mut self, kind: u8, query: &[u8], hash: u64) -> usize {
+        self.store(kind, query, hash);
+        self.used - 1
+    }
+
+    /// A new entry for `query` and the loaded window.
+    fn store(&mut self, kind: u8, query: &[u8], hash: u64) -> &mut MemoEntry {
+        if self.used == self.entries.len() {
+            self.entries.push(MemoEntry::default());
+        }
+        let entry = &mut self.entries[self.used];
+        self.used += 1;
+        entry.kind = kind;
+        entry.hash = hash;
+        entry.query.clear();
+        entry.query.extend_from_slice(query);
+        entry.codes.clear();
+        entry.codes.extend_from_slice(&self.window);
+        entry.fresh = false;
+        entry
+    }
 }
 
 impl MapProfile {
@@ -381,6 +716,7 @@ impl MapProfile {
         self.candidates_before_filtering += other.candidates_before_filtering;
         self.candidates_after_filtering += other.candidates_after_filtering;
         self.identity_comparisons += other.identity_comparisons;
+        self.identity_reused += other.identity_reused;
     }
 }
 
@@ -609,6 +945,21 @@ pub fn map_read_with_workspace(
     profile: &mut MapProfile,
     workspace: &mut MappingWorkspace,
 ) -> Vec<Mapping> {
+    map_read_with_qualities(read_id, read, &[], index, params, profile, workspace)
+}
+
+/// [`map_read_with_workspace`] for a read with its base qualities (Phred + 33, one per base;
+/// empty when there are none), which only the base counts read
+/// ([`RuntimeIndex::set_pileup_min_base_quality`]).
+pub fn map_read_with_qualities(
+    read_id: &str,
+    read: &[u8],
+    qualities: &[u8],
+    index: &RuntimeIndex,
+    params: MapParams,
+    profile: &mut MapProfile,
+    workspace: &mut MappingWorkspace,
+) -> Vec<Mapping> {
     if read.is_empty() || params.top_n == 0 {
         return Vec::new();
     }
@@ -619,6 +970,16 @@ pub fn map_read_with_workspace(
     if candidates.is_empty() {
         return Vec::new();
     }
+    // The candidates on counted genomes, the best of each, before selection drops any.
+    let counted = if index.counts_pileup() && !params.long_read_chaining {
+        counted_candidates(
+            &candidates,
+            |reference| index.counted_genome(reference),
+            &mut workspace.counted_places,
+        )
+    } else {
+        Vec::new()
+    };
     let coded = CodedRead::new(read);
     let mut mappings = match marker_gene_read_parts(&candidates, read.len(), index, params) {
         Some(parts) => {
@@ -637,7 +998,206 @@ pub fn map_read_with_workspace(
     };
     profile.candidates_after_filtering += mappings.len() as u64;
     set_ranks(&mut mappings);
+    if !counted.is_empty() && !mappings.is_empty() {
+        add_to_pileup(
+            &coded,
+            qualities,
+            &counted,
+            &mappings,
+            index,
+            params,
+            &mut workspace.pileup,
+        );
+    }
     mappings
+}
+
+/// No place among a read's counted candidates ([`MappingWorkspace::counted_places`]).
+const NO_PLACE: u32 = u32::MAX;
+
+/// The best-scored candidate on each counted genome (`genome_of` a reference), in the order in
+/// which the genomes first come; of equally scored candidates the first. `places` (all
+/// [`NO_PLACE`], or empty) finds a genome's candidate without searching the genomes found
+/// before, whose number grows with the read's candidates; it is left all [`NO_PLACE`] again.
+fn counted_candidates(
+    candidates: &[Candidate],
+    genome_of: impl Fn(u32) -> Option<u32>,
+    places: &mut Vec<u32>,
+) -> Vec<Candidate> {
+    let mut best: Vec<(u32, Candidate)> = Vec::new();
+    for candidate in candidates {
+        let Some(genome) = genome_of(candidate.ref_id) else {
+            continue;
+        };
+        let place = genome as usize;
+        if places.len() <= place {
+            places.resize(place + 1, NO_PLACE);
+        }
+        match places[place] {
+            NO_PLACE => {
+                places[place] =
+                    u32::try_from(best.len()).expect("fewer counted genomes than u32::MAX");
+                best.push((genome, *candidate));
+            }
+            kept => {
+                let kept = &mut best[kept as usize].1;
+                if kept.score < candidate.score {
+                    *kept = *candidate;
+                }
+            }
+        }
+    }
+    for &(genome, _) in &best {
+        places[genome as usize] = NO_PLACE;
+    }
+    best.into_iter().map(|(_, candidate)| candidate).collect()
+}
+
+/// Add the read's stretch on each counted genome of its species to `pileup`.
+///
+/// A read counts for the species of its best mappings only (a read of another species seeds
+/// conserved genes). Its stretch is the seed's diagonal extended as the mapper extends a
+/// short read ([`refine_interval`]: through isolated mismatches, ends trimmed of mismatch
+/// runs), so read and reference positions correspond one to one and no alignment is needed.
+/// The stretch must pass the mapper's identity and mapped-fraction cutoffs; a read with an
+/// insertion or deletion inside fails them or ends its stretch before it. Bases below the
+/// quality cutoff are not read ([`RuntimeIndex::set_pileup_min_base_quality`]); `qualities`
+/// are the read's, in its own orientation.
+fn add_to_pileup(
+    read: &CodedRead,
+    qualities: &[u8],
+    counted: &[Candidate],
+    mappings: &[Mapping],
+    index: &RuntimeIndex,
+    params: MapParams,
+    pileup: &mut PileupBuffer,
+) {
+    let best = mappings[0].score;
+    for candidate in counted {
+        let species = index
+            .reference_candidate_groups(candidate.ref_id)
+            .profile_taxon;
+        if !mappings
+            .iter()
+            .take_while(|mapping| mapping.score == best)
+            .any(|mapping| mapping.candidate_groups.profile_taxon == species)
+        {
+            continue;
+        }
+        let reference = index.reference(candidate.ref_id);
+        let query = read.strand(candidate.strand);
+        let (seed_start, seed_end) = if params.full_read_interval {
+            (0, query.len())
+        } else {
+            (candidate.query_seed_start, candidate.query_seed_end)
+        };
+        let Some((qs, qe, rs, re)) = refine_interval(
+            query,
+            &reference,
+            candidate.diag,
+            seed_start,
+            seed_end,
+            params.extension_max_mismatches,
+        ) else {
+            continue;
+        };
+        debug_assert_eq!(qe - qs, re - rs);
+        // A run of more than `extension_max_mismatches` mismatches stopped the extension where
+        // more than that many bases are left past the stretch; fewer are a trimmed end.
+        let run = params.extension_max_mismatches;
+        let stopped_left = qs > run && rs > run;
+        let stopped_right = query.len() - qe > run && reference.len() - re > run;
+        if stopped_left {
+            pileup.stops.push(PileupStop {
+                ref_id: candidate.ref_id,
+                position: rs as u32,
+                right: false,
+            });
+        }
+        if stopped_right {
+            pileup.stops.push(PileupStop {
+                ref_id: candidate.ref_id,
+                position: re as u32,
+                right: true,
+            });
+        }
+        let start = pileup.differences.len();
+        let (mut compared, mut differing) = (0usize, 0usize);
+        let min_quality = index.pileup_min_base_quality;
+        let checks_quality = min_quality > 0 && qualities.len() == query.len();
+        let last = query.len().saturating_sub(1);
+        for offset in 0..qe - qs {
+            let Some(base) = reference.code_at(rs + offset) else {
+                continue;
+            };
+            let at = qs + offset;
+            let code = query[at];
+            let low_quality = checks_quality && {
+                // The read's own position: the reverse strand runs from its end.
+                let own = if candidate.strand == 1 { at } else { last - at };
+                qualities[own].saturating_sub(33) < min_quality
+            };
+            if code == OTHER_BASE || low_quality {
+                pileup.differences.push(((rs + offset) as u32, OTHER_BASE));
+                continue;
+            }
+            compared += 1;
+            if code != base {
+                differing += 1;
+                pileup.differences.push(((rs + offset) as u32, code));
+            }
+        }
+        let identity = 1.0 - differing as f64 / compared.max(1) as f64;
+        if compared == 0
+            || identity < params.min_identity
+            || (compared as f64) < params.min_mapped_frac * query.len() as f64
+        {
+            pileup.differences.truncate(start);
+            continue;
+        }
+        let (mut rs, mut re) = (rs, re);
+        let window = index.pileup_stop_trim as usize;
+        if window > 0 && (stopped_left || stopped_right) {
+            // The stretch's mismatches, in reference order.
+            let mismatches = || {
+                pileup.differences[start..]
+                    .iter()
+                    .filter(|&&(_, code)| code != OTHER_BASE)
+                    .map(|&(position, _)| position as usize)
+            };
+            if stopped_right {
+                if let Some(first) = mismatches().find(|&position| position + window >= re) {
+                    re = first;
+                }
+            }
+            if stopped_left {
+                if let Some(last) = mismatches()
+                    .filter(|&position| position < re)
+                    .take_while(|&position| position < rs + window)
+                    .last()
+                {
+                    rs = last + 1;
+                }
+            }
+            if rs >= re {
+                pileup.differences.truncate(start);
+                continue;
+            }
+            let kept: Vec<(u32, u8)> = pileup.differences[start..]
+                .iter()
+                .copied()
+                .filter(|&(position, _)| (rs..re).contains(&(position as usize)))
+                .collect();
+            pileup.differences.truncate(start);
+            pileup.differences.extend(kept);
+        }
+        pileup.stretches.push(PileupStretch {
+            ref_id: candidate.ref_id,
+            ref_start: rs as u32,
+            len: (re - rs) as u32,
+            differences_end: pileup.differences.len() as u32,
+        });
+    }
 }
 
 /// The candidates of a long read with a candidate on a marker gene, split by
@@ -719,6 +1279,24 @@ fn marker_gene_read_parts(
 fn select_mappings(
     read_id: &str,
     read: &CodedRead,
+    candidates: Vec<Candidate>,
+    index: &RuntimeIndex,
+    params: MapParams,
+    profile: &mut MapProfile,
+    workspace: &mut MappingWorkspace,
+) -> Vec<Mapping> {
+    workspace.edit_distance.memo.clear();
+    workspace.edit_distance.memo.hits = 0;
+    let mappings =
+        select_mappings_inner(read_id, read, candidates, index, params, profile, workspace);
+    profile.identity_reused += workspace.edit_distance.memo.hits;
+    mappings
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_mappings_inner(
+    read_id: &str,
+    read: &CodedRead,
     mut candidates: Vec<Candidate>,
     index: &RuntimeIndex,
     params: MapParams,
@@ -728,6 +1306,11 @@ fn select_mappings(
     candidates.sort_unstable_by(|a, b| {
         b.score
             .cmp(&a.score)
+            .then_with(|| {
+                index
+                    .reference_tie_rank(a.ref_id)
+                    .cmp(&index.reference_tie_rank(b.ref_id))
+            })
             .then_with(|| a.ref_id.cmp(&b.ref_id))
             .then_with(|| a.diag.cmp(&b.diag))
     });
@@ -752,6 +1335,31 @@ fn select_mappings(
         primary_indices.len(),
     );
     let mut rescue_evaluates_beyond_score_ratio = false;
+    // The candidates of the genomes first in the sample's order (below) depend only on which the
+    // primary limit admits: known now, and evaluated after the primary ones.
+    let evaluate_leading = candidate_evaluation_limited && index.has_tie_ranks();
+    let leading_indices = if evaluate_leading {
+        let mut admitted = vec![false; candidates.len()];
+        for &i in &primary_indices {
+            admitted[i] = true;
+        }
+        leading_candidate_indices(&candidates, &mut admitted, index, params, best_score)
+    } else {
+        Vec::new()
+    };
+    let ahead: Vec<usize> = primary_indices
+        .iter()
+        .chain(&leading_indices)
+        .copied()
+        .collect();
+    prefetch_global_identities(
+        read,
+        &candidates,
+        &ahead,
+        index,
+        params,
+        &mut workspace.edit_distance,
+    );
     for index_in_candidates in primary_indices {
         evaluated[index_in_candidates] = true;
         if let Some(mapping) = evaluate_candidate(
@@ -768,11 +1376,39 @@ fn select_mappings(
         }
     }
 
+    // The best candidate of each of the genomes first in the sample's order is evaluated as well
+    // ([`leading_candidate_indices`]).
+    if evaluate_leading {
+        for &i in &leading_indices {
+            evaluated[i] = true;
+            if let Some(mapping) = evaluate_candidate(
+                read_id,
+                read,
+                &candidates[i],
+                index,
+                params,
+                second_score,
+                profile,
+                &mut workspace.edit_distance,
+            ) {
+                mappings.push(mapping);
+            }
+        }
+        let min_score = best_score * params.score_ratio;
+        candidate_evaluation_limited = candidates
+            .iter()
+            .zip(&evaluated)
+            .any(|(c, seen)| !seen && c.score as f64 >= min_score);
+    }
+
     if should_rescue_long_read(&mappings, params) {
         rescue_evaluates_beyond_score_ratio = true;
         let rescue_limit = long_read_rescue_eval_limit(params).min(candidates.len());
         let mut evaluated_count = evaluated.iter().filter(|seen| **seen).count();
-        for (index_in_candidates, candidate) in candidates.iter().enumerate() {
+        // The next candidates not yet evaluated, up to the limit: all evaluated, so their
+        // global distances are computed ahead.
+        let mut rescue_indices = Vec::new();
+        for index_in_candidates in 0..candidates.len() {
             if evaluated_count >= rescue_limit {
                 break;
             }
@@ -781,10 +1417,21 @@ fn select_mappings(
             }
             evaluated[index_in_candidates] = true;
             evaluated_count += 1;
+            rescue_indices.push(index_in_candidates);
+        }
+        prefetch_global_identities(
+            read,
+            &candidates,
+            &rescue_indices,
+            index,
+            params,
+            &mut workspace.edit_distance,
+        );
+        for &index_in_candidates in &rescue_indices {
             if let Some(mapping) = evaluate_candidate(
                 read_id,
                 read,
-                candidate,
+                &candidates[index_in_candidates],
                 index,
                 params,
                 second_score,
@@ -818,12 +1465,66 @@ fn select_mappings(
     } else {
         CandidateBoundary::COMPLETE
     };
+    let leveled = if params.long_read_chaining && params.level_long_reads {
+        let part = level_long_read_mappings(read, index, params, profile, &mut mappings, workspace);
+        mappings.sort_unstable_by(mapping_order);
+        part
+    } else {
+        None
+    };
+    // The top-n cut keeps the genomes that fit this read best, so a genome is seen only on the
+    // reads it fits well, and looks closer to the sample than it is. The best mapping of each
+    // of the sample's leading genomes is kept on every read, however many genomes fit it better.
+    let mut kept_leading: Vec<Mapping> = Vec::new();
+    if mappings.len() > params.top_n && index.reference_leading.is_some() {
+        for mapping in &mappings {
+            if index.reference_is_leading(mapping.ref_index)
+                && !kept_leading.iter().any(|kept| {
+                    kept.candidate_groups.terminal_taxon == mapping.candidate_groups.terminal_taxon
+                })
+            {
+                kept_leading.push(mapping.clone());
+            }
+        }
+    }
     candidate_boundary = candidate_boundary.union(retain_taxon_diverse_mappings(
         &mut mappings,
         params.top_n,
         &mut workspace.candidate_selection,
     ));
-    if params.long_read_extension == LongReadExtension::Retained {
+    for leading in kept_leading {
+        if !mappings.iter().any(|kept| {
+            kept.candidate_groups.terminal_taxon == leading.candidate_groups.terminal_taxon
+        }) {
+            mappings.push(leading);
+        }
+    }
+    if let Some((from, to)) = leveled {
+        // The leveled mappings already span the read's part; only the others are extended.
+        let len = read.len();
+        let (mut done, mut rest): (Vec<Mapping>, Vec<Mapping>) =
+            std::mem::take(&mut mappings).into_iter().partition(|m| {
+                let (start, end) = if m.strand == 1 {
+                    (m.query_start, m.query_end)
+                } else {
+                    (
+                        len.saturating_sub(m.query_end),
+                        len.saturating_sub(m.query_start),
+                    )
+                };
+                start >= from
+                    && end <= to
+                    && m.score == m.adjusted_score
+                    && retained_support_score(m) == 0
+            });
+        if params.long_read_extension == LongReadExtension::Retained {
+            extend_retained_long_read_mappings(read, index, params, profile, &mut rest, workspace);
+        }
+        done.append(&mut rest);
+        mappings = done;
+        dedup_mappings_preserve_order(&mut mappings);
+        mappings.sort_unstable_by(mapping_order);
+    } else if params.long_read_extension == LongReadExtension::Retained {
         extend_retained_long_read_mappings(read, index, params, profile, &mut mappings, workspace);
         dedup_mappings_preserve_order(&mut mappings);
         // Extension re-scores each mapping in place, so the pre-extension
@@ -1081,6 +1782,7 @@ fn evaluate_candidate_interval(
         pair_id: 0,
         candidate_groups: index.reference_candidate_groups(candidate.ref_id),
         candidate_boundary: CandidateBoundary::COMPLETE,
+        tie_rank: index.reference_tie_rank(candidate.ref_id),
     })
 }
 
@@ -1571,6 +2273,13 @@ fn extension_slack(query_bases: usize) -> usize {
 /// Code of a base that is not A, C, G or T.
 const OTHER_BASE: u8 = 4;
 
+/// The read base code of a [`PileupBuffer`] difference where the read has no A, C, G or T, or
+/// a base below the quality cutoff.
+pub const PILEUP_NO_BASE: u8 = OTHER_BASE;
+
+/// A reference whose bases the run does not count ([`RuntimeIndex::set_pileup_references`]).
+pub const NOT_COUNTED: u32 = u32::MAX;
+
 /// A read as base codes on both strands, [`OTHER_BASE`] where a base is not
 /// A, C, G or T. A read is coded once; every comparison with a reference
 /// reads these codes.
@@ -1740,7 +2449,75 @@ fn mapping_order(a: &Mapping, b: &Mapping) -> std::cmp::Ordering {
         .cmp(&a.score)
         .then_with(|| b.mapped_bases.cmp(&a.mapped_bases))
         .then_with(|| b.identity.total_cmp(&a.identity))
+        .then_with(|| a.tie_rank.cmp(&b.tie_rank))
         .then_with(|| a.ref_id.cmp(&b.ref_id))
+}
+
+/// The genomes (most-specific candidate endpoints) that hold one of the
+/// best-seeded candidates of `read`, each once, in `out`. The genome a read
+/// comes from is among them on nearly every read, a relative only where the
+/// two share the read's seeds; counted over a sample of reads, this orders the
+/// genomes by how well the sample's reads seed them
+/// ([`RuntimeIndex::set_terminal_group_tie_ranks`]). No alignment is made.
+pub fn best_seeded_groups(
+    read: &[u8],
+    index: &RuntimeIndex,
+    params: MapParams,
+    out: &mut Vec<u32>,
+) {
+    out.clear();
+    if read.is_empty() {
+        return;
+    }
+    let mut profile = MapProfile::default();
+    let candidates = collect_candidates(read, index, params, &mut profile, |_| true);
+    let Some(best) = candidates.iter().map(|c| c.score).max() else {
+        return;
+    };
+    // With leveled long reads, a long read's best-seeded genomes are those in the best band of
+    // chain scores, not only those with the single best score.
+    let banded = params.long_read_chaining && params.level_long_reads;
+    out.extend(
+        candidates
+            .iter()
+            .filter(|c| {
+                if banded {
+                    chain_score_band(c.score, best) == 0
+                } else {
+                    c.score == best
+                }
+            })
+            .map(|c| index.reference_candidate_groups(c.ref_id).terminal_taxon),
+    );
+    out.sort_unstable();
+    out.dedup();
+}
+
+/// The references that hold one of the best-seeded candidates of `read`, each once, in
+/// `out` (as [`best_seeded_groups`], by reference instead of by endpoint).
+pub fn best_seeded_references(
+    read: &[u8],
+    index: &RuntimeIndex,
+    params: MapParams,
+    out: &mut Vec<u32>,
+) {
+    out.clear();
+    if read.is_empty() {
+        return;
+    }
+    let mut profile = MapProfile::default();
+    let candidates = collect_candidates(read, index, params, &mut profile, |_| true);
+    let Some(best) = candidates.iter().map(|c| c.score).max() else {
+        return;
+    };
+    out.extend(
+        candidates
+            .iter()
+            .filter(|c| c.score == best)
+            .map(|c| c.ref_id),
+    );
+    out.sort_unstable();
+    out.dedup();
 }
 
 fn candidate_eval_limit(params: MapParams) -> usize {
@@ -2241,12 +3018,21 @@ fn chain_anchors(
     let mut scores = vec![k as i64; n];
     let mut lengths = vec![1usize; n];
     let mut predecessors = vec![None; n];
+    // The highest score of the anchors up to each. No step adds more than `k`, and an anchor
+    // takes a predecessor only on a strictly higher score: once the highest score of the anchors
+    // still to look back at, plus `k`, does not exceed the anchor's score, none of them can be
+    // taken, and the look-back stops. The chains are those of the full look-back; on a read's
+    // collinear anchors it stops after two or three instead of up to `max_prev`.
+    let mut highest = vec![0i64; n];
     let mut best = 0usize;
 
     for i in 0..n {
         let anchor_i = anchors[i];
         let lower = i.saturating_sub(max_prev);
         for j in (lower..i).rev() {
+            if highest[j] + k as i64 <= scores[i] {
+                break;
+            }
             let anchor_j = anchors[j];
             if anchor_j.q >= anchor_i.q || anchor_j.r >= anchor_i.r {
                 continue;
@@ -2273,6 +3059,11 @@ fn chain_anchors(
                 predecessors[i] = Some(j);
             }
         }
+        highest[i] = if i == 0 {
+            scores[i]
+        } else {
+            highest[i - 1].max(scores[i])
+        };
         if scores[i] > scores[best] || (scores[i] == scores[best] && lengths[i] > lengths[best]) {
             best = i;
         }
@@ -2318,6 +3109,1511 @@ fn chain_anchors(
         ref_seed_start,
         ref_seed_end,
     })
+}
+
+/// The genomes of each species that the sample's genome order puts first: each keeps its best
+/// mapping on every read it maps to, however many genomes fit the read better.
+const LEADING_GENOMES: usize = 4;
+
+/// Seed-chain scores of a long read that differ by less than a twentieth of
+/// the read's best score fall in one band: the chains of one read on genomes
+/// that are identical along it differ by that much in which seeds the index
+/// holds, so the difference says nothing about which genome the read is from.
+#[inline]
+fn chain_score_band(score: i64, best: i64) -> i64 {
+    let best = best.max(1);
+    ((best - score).max(0) * 20) / best
+}
+
+/// Fewest edits between the whole `query` and any stretch of the reference
+/// codes (an infix of them: neither end of the reference is charged), with the
+/// number of reference codes up to the end of the best stretch (the first of
+/// the best). The Myers bit-vector recurrence of
+/// [`exact_bitvector_edit_distance`] with a top row of zeros.
+fn infix_bitvector_edit_distance<I>(
+    query: &[u8],
+    reference_codes: I,
+    workspace: &mut EditDistanceWorkspace,
+) -> (usize, usize)
+where
+    I: IntoIterator<Item = u8>,
+{
+    debug_assert!(!query.is_empty());
+    const WORD_BITS: usize = u64::BITS as usize;
+    let word_count = query.len().div_ceil(WORD_BITS);
+    for masks in &mut workspace.peq {
+        masks.resize(word_count, 0);
+        masks.fill(0);
+    }
+    for (position, &code) in query.iter().enumerate() {
+        if let Some(code) = known_code(code) {
+            workspace.peq[usize::from(code)][position / WORD_BITS] |=
+                1u64 << (position % WORD_BITS);
+        }
+    }
+    let tail_bits = query.len() % WORD_BITS;
+    let tail_mask = if tail_bits == 0 {
+        u64::MAX
+    } else {
+        (1u64 << tail_bits) - 1
+    };
+    let last_word = word_count - 1;
+    let score_bit = 1u64 << ((query.len() - 1) % WORD_BITS);
+    workspace.positive.resize(word_count, u64::MAX);
+    workspace.positive.fill(u64::MAX);
+    workspace.positive[last_word] = tail_mask;
+    workspace.negative.resize(word_count, 0);
+    workspace.negative.fill(0);
+
+    let mut score = query.len();
+    let (mut best, mut best_end) = (score, 0usize);
+    for (column, reference_code) in reference_codes.into_iter().enumerate() {
+        let eq = &workspace.peq[usize::from(reference_code)];
+        let mut add_carry = false;
+        // The top row is zero everywhere: nothing is carried into the first limb.
+        let mut positive_shift_carry = 0u64;
+        let mut negative_shift_carry = 0u64;
+        for word in 0..word_count {
+            let positive = workspace.positive[word];
+            let negative = workspace.negative[word];
+            let equality = eq[word];
+            let vertical = equality | negative;
+            let (sum, carry1) = (equality & positive).overflowing_add(positive);
+            let (sum, carry2) = sum.overflowing_add(u64::from(add_carry));
+            add_carry = carry1 || carry2;
+            let horizontal = (sum ^ positive) | equality;
+            let positive_horizontal = negative | !(horizontal | positive);
+            let negative_horizontal = positive & horizontal;
+            if word == last_word {
+                if positive_horizontal & score_bit != 0 {
+                    score += 1;
+                } else if negative_horizontal & score_bit != 0 {
+                    score -= 1;
+                }
+            }
+            let next_positive_carry = positive_horizontal >> (WORD_BITS - 1);
+            let next_negative_carry = negative_horizontal >> (WORD_BITS - 1);
+            let shifted_positive = (positive_horizontal << 1) | positive_shift_carry;
+            let shifted_negative = (negative_horizontal << 1) | negative_shift_carry;
+            positive_shift_carry = next_positive_carry;
+            negative_shift_carry = next_negative_carry;
+            let mask = if word == last_word {
+                tail_mask
+            } else {
+                u64::MAX
+            };
+            workspace.positive[word] = (shifted_negative | !(vertical | shifted_positive)) & mask;
+            workspace.negative[word] = (shifted_positive & vertical) & mask;
+        }
+        if score < best {
+            best = score;
+            best_end = column + 1;
+        }
+    }
+    (best, best_end)
+}
+
+/// The edit distance of [`exact_bitvector_edit_distance`] (`infix` false) or of
+/// [`infix_bitvector_edit_distance`] (`infix` true, with the first column of the best), computed
+/// on a band of diagonals only, and exact all the same.
+///
+/// A path with at most `k` edits stays within `k` of the diagonals it starts and ends on, so only
+/// those cells are computed (Ukkonen's band), 64 query rows at a time (Myers 1999, the block
+/// algorithm). Cells left out above the band are taken one larger every column, and rows that
+/// join below it one larger every row: never smaller than they are. A distance of at most `k` is
+/// then exact (its path lies in the band), and a larger result means more than `k` edits: `k`
+/// doubles until the distance fits. It starts at `hint` (edits per base, from the read's
+/// previous alignment) with a margin, else at the length difference plus [`BAND_START`] of the
+/// length: a hint only sets how fast the result comes, never what it is.
+fn banded_edit_distance(
+    query: &[u8],
+    codes: &[u8],
+    infix: bool,
+    hint: Option<f64>,
+    workspace: &mut EditDistanceWorkspace,
+) -> (usize, usize) {
+    debug_assert!(!query.is_empty() && !codes.is_empty());
+    let (m, n) = (query.len(), codes.len());
+    load_query_masks(query, workspace);
+    let most = if infix { m } else { m.max(n) };
+    let start = if infix {
+        m.saturating_sub(n)
+    } else {
+        m.abs_diff(n)
+    };
+    let first_k = match hint {
+        Some(rate) => {
+            start.max((rate * BAND_HINT_MARGIN * m.max(n) as f64) as usize) + BAND_HINT_PAD
+        }
+        None => start + (m.max(n) as f64 * BAND_START) as usize + 32,
+    };
+    let mut k = first_k;
+    loop {
+        k = k.min(most);
+        if let Some(found) = banded_pass(m, codes, k, infix, workspace) {
+            return found;
+        }
+        if k == most {
+            // Unreachable: no distance exceeds `most`.
+            debug_assert!(false, "a band of {k} edits failed");
+            return if infix {
+                infix_bitvector_edit_distance(query, codes.iter().copied(), workspace)
+            } else {
+                (
+                    exact_bitvector_edit_distance(query, codes.iter().copied(), workspace),
+                    n,
+                )
+            };
+        }
+        k = if hint.is_some() {
+            ((k as f64 * BAND_GROWTH) as usize).max(k + 1)
+        } else {
+            k * 2
+        };
+    }
+}
+
+/// The share of the length a band starts with when nothing hints at the distance.
+const BAND_START: f64 = 0.12;
+
+/// A hinted edits-per-base rate is taken this much larger, and the band this many edits wider.
+const BAND_HINT_MARGIN: f64 = 1.15;
+const BAND_HINT_PAD: usize = 24;
+
+/// A hinted band too narrow for the distance grows by this factor. Only the speed depends on
+/// where a band starts and how fast it grows, never the result.
+const BAND_GROWTH: f64 = 2.0;
+
+/// Query-position masks of `query` for A, C, G, T (and none for ambiguous codes).
+fn load_query_masks(query: &[u8], workspace: &mut EditDistanceWorkspace) {
+    let word_count = query.len().div_ceil(64);
+    for masks in &mut workspace.peq {
+        masks.resize(word_count, 0);
+        masks.fill(0);
+    }
+    for (position, &code) in query.iter().enumerate() {
+        if let Some(code) = known_code(code) {
+            workspace.peq[usize::from(code)][position / 64] |= 1u64 << (position % 64);
+        }
+    }
+}
+
+/// Myers' column step on one 64-row word of a wide integer: the vertical deltas `pv`/`mv`
+/// advance by a reference code with equality mask `eq`; the addition's carry and the bits
+/// shifted out pass on to the next word. Returns the horizontal deltas (before the shift).
+#[inline(always)]
+fn myers_word(
+    pv: &mut u64,
+    mv: &mut u64,
+    eq: u64,
+    carry: &mut u64,
+    shift_positive: &mut u64,
+    shift_negative: &mut u64,
+) -> (u64, u64) {
+    let xv = eq | *mv;
+    let wide = u128::from(eq & *pv) + u128::from(*pv) + u128::from(*carry);
+    *carry = (wide >> 64) as u64;
+    let xh = ((wide as u64) ^ *pv) | eq;
+    let ph = *mv | !(xh | *pv);
+    let mh = *pv & xh;
+    let ph_shifted = (ph << 1) | *shift_positive;
+    let mh_shifted = (mh << 1) | *shift_negative;
+    *shift_positive = ph >> 63;
+    *shift_negative = mh >> 63;
+    *pv = mh_shifted | !(xv | ph_shifted);
+    *mv = ph_shifted & xv;
+    (ph, mh)
+}
+
+/// One pass of [`banded_edit_distance`] for at most `k` edits: the distance (and for an infix the
+/// first column of the best) when it is at most `k`.
+///
+/// Computed: the blocks of 64 rows that can hold a cell of a path with at most `k` edits. A
+/// path's cells hold at most `k`, and so does a cell plus the least it still costs to reach the
+/// last row (rows left over columns left). Blocks join below while the bottom row of the lowest
+/// holds at most `k + 1` (a path reaches the rows below through it, in this column or
+/// diagonally from the one before), and leave below once all their cells exceed `k`; blocks
+/// leave above once every cell exceeds `k` with that cost added, or lies off Ukkonen's band. An
+/// infix path may start in any column of the top row: until no later start can stay within `k`,
+/// no block leaves above. The cells of a path within `k` are then always computed and exact
+/// (induction along the path); the others are never smaller than they are. Only the values at
+/// the bottom of the first and the last block are kept: a block's rows add up its deltas.
+fn banded_pass(
+    m: usize,
+    codes: &[u8],
+    k: usize,
+    infix: bool,
+    workspace: &mut EditDistanceWorkspace,
+) -> Option<(usize, usize)> {
+    const WORD: usize = 64;
+    let (rows, columns, k) = (m as i64, codes.len() as i64, k as i64);
+    let delta = columns - rows;
+    // The diagonals (column - row) a path of at most k edits can use.
+    let (low, high) = if infix {
+        if -delta > k {
+            return None;
+        }
+        (-k, delta + k)
+    } else {
+        if delta.abs() > k {
+            return None;
+        }
+        let spare = (k - delta.abs()) / 2;
+        (delta.min(0) - spare, delta.max(0) + spare)
+    };
+    let final_block = (m - 1) / WORD;
+    let score_bit = 1u64 << ((m - 1) % WORD);
+    let tail_mask = if m.is_multiple_of(WORD) {
+        u64::MAX
+    } else {
+        (1u64 << (m % WORD)) - 1
+    };
+    let bottom_row = |block: usize| m.min((block + 1) * WORD) as i64;
+    let block_rows = |block: usize| bottom_row(block) - (block * WORD) as i64;
+    let mask = |block: usize| {
+        if block == final_block {
+            tail_mask
+        } else {
+            u64::MAX
+        }
+    };
+    let out_bit = |block: usize| {
+        if block == final_block {
+            score_bit
+        } else {
+            1u64 << 63
+        }
+    };
+    let step = |ph: u64, mh: u64, block: usize| {
+        let bit = out_bit(block);
+        i64::from(ph & bit != 0) - i64::from(mh & bit != 0)
+    };
+    let EditDistanceWorkspace {
+        peq,
+        positive,
+        negative,
+        ..
+    } = workspace;
+    positive.resize(final_block + 1, 0);
+    negative.resize(final_block + 1, 0);
+    // The rise from the row above a block to its bottom row.
+    let rise = |pv: u64, mv: u64, block: usize| {
+        let mask = mask(block);
+        i64::from((pv & mask).count_ones()) - i64::from((mv & mask).count_ones())
+    };
+    // Column 0 holds the row numbers; below row k + 1 no path of at most k edits starts.
+    let mut first = 0usize;
+    let mut last = (rows.min(k + 1).max(1) - 1) as usize / WORD;
+    for block in 0..=last {
+        positive[block] = mask(block);
+        negative[block] = 0;
+    }
+    let mut top = bottom_row(first);
+    let mut bottom = bottom_row(last);
+    let (mut best, mut best_end) = (rows, 0usize);
+    for (index, &code) in codes.iter().enumerate() {
+        let column = index as i64 + 1;
+        let eq_column = &peq[usize::from(code)];
+        // Above the band the row rises by one a column (the top row of an infix stays 0).
+        let mut carry = 0u64;
+        let mut shift_positive = u64::from(!(infix && first == 0));
+        let mut shift_negative = 0u64;
+        let (ph, mh) = myers_word(
+            &mut positive[first],
+            &mut negative[first],
+            eq_column[first],
+            &mut carry,
+            &mut shift_positive,
+            &mut shift_negative,
+        );
+        let top_step = step(ph, mh, first);
+        let (mut ph, mut mh) = (ph, mh);
+        for ((pv, mv), &eq) in positive[first + 1..=last]
+            .iter_mut()
+            .zip(&mut negative[first + 1..=last])
+            .zip(&eq_column[first + 1..=last])
+        {
+            (ph, mh) = myers_word(
+                pv,
+                mv,
+                eq,
+                &mut carry,
+                &mut shift_positive,
+                &mut shift_negative,
+            );
+        }
+        let mut last_step = step(ph, mh, last);
+        top += top_step;
+        bottom += last_step;
+        // Rows below join while a path can reach them through the last block's bottom row,
+        // in this column or diagonally from the one before (one more, at most).
+        let mut joined = false;
+        while last < final_block
+            && bottom <= k + 1
+            && ((last + 1) * WORD + 1) as i64 <= column - low
+        {
+            // The new block one column ago: one more every row below the block above.
+            bottom = bottom - last_step + block_rows(last + 1);
+            last += 1;
+            positive[last] = mask(last);
+            negative[last] = 0;
+            (ph, mh) = myers_word(
+                &mut positive[last],
+                &mut negative[last],
+                eq_column[last],
+                &mut carry,
+                &mut shift_positive,
+                &mut shift_negative,
+            );
+            last_step = step(ph, mh, last);
+            bottom += last_step;
+            joined = true;
+        }
+        if !joined {
+            // All cells of the last block exceed k; or, for a global path, with the least it
+            // still costs to reach the last cell (columns left over rows left) added.
+            while last > first
+                && (bottom - (block_rows(last) - 1) > k
+                    || (!infix
+                        && bottom
+                            - ((rows - bottom_row(last)) - (columns - column))
+                            - 2 * (block_rows(last) - 1)
+                            > k))
+            {
+                bottom -= rise(positive[last], negative[last], last);
+                last -= 1;
+            }
+        }
+        if !infix || column > high {
+            while first < last {
+                let at = bottom_row(first);
+                let least_left = (rows - at) - (columns - column);
+                if top - (WORD as i64 - 1) > k || top + least_left > k || column - at > high {
+                    first += 1;
+                    top += rise(positive[first], negative[first], first);
+                } else {
+                    break;
+                }
+            }
+        }
+        if infix && last == final_block && bottom < best {
+            best = bottom;
+            best_end = column as usize;
+        }
+    }
+    if infix {
+        (best <= k).then_some((best as usize, best_end))
+    } else {
+        (last == final_block && bottom <= k).then_some((bottom as usize, codes.len()))
+    }
+}
+
+/// Windows aligned at once by [`banded_pass_lanes`].
+const LANES: usize = 4;
+
+/// One window of [`banded_pass_lanes`] and the state of its band, as in [`banded_pass`].
+#[derive(Clone, Copy, Default)]
+struct BandLane {
+    columns: usize,
+    k: i64,
+    low: i64,
+    high: i64,
+    first: usize,
+    last: usize,
+    top: i64,
+    bottom: i64,
+    best: i64,
+    best_end: usize,
+    running: bool,
+    /// The first block's horizontal deltas this column, and the last block's with the carries
+    /// that leave it.
+    top_ph: u64,
+    top_mh: u64,
+    ph: u64,
+    mh: u64,
+    carry: u64,
+    shift_positive: u64,
+    shift_negative: u64,
+}
+
+/// [`myers_word`] on the same block of [`LANES`] windows: each lane its own vertical deltas,
+/// equality mask and carries. The addition's carry is taken from the top bits (no wider integer),
+/// so that the lanes vectorize: `a + p` carries out where both top bits are set or one is and the
+/// sum's is not; adding the 0 or 1 that comes in carries out only from all ones.
+#[inline(always)]
+fn myers_lanes(
+    pv: &mut [u64; LANES],
+    mv: &mut [u64; LANES],
+    eq: &[u64; LANES],
+    carry: &mut [u64; LANES],
+    shift_positive: &mut [u64; LANES],
+    shift_negative: &mut [u64; LANES],
+    ph_out: &mut [u64; LANES],
+    mh_out: &mut [u64; LANES],
+) {
+    for l in 0..LANES {
+        let (p, n, e) = (pv[l], mv[l], eq[l]);
+        let xv = e | n;
+        let a = e & p;
+        let sum = a.wrapping_add(p);
+        let out = ((a & p) | ((a | p) & !sum)) >> 63;
+        let total = sum.wrapping_add(carry[l]);
+        carry[l] = out | ((sum & !total) >> 63);
+        let xh = (total ^ p) | e;
+        let ph = n | !(xh | p);
+        let mh = p & xh;
+        let ph_shifted = (ph << 1) | shift_positive[l];
+        let mh_shifted = (mh << 1) | shift_negative[l];
+        shift_positive[l] = ph >> 63;
+        shift_negative[l] = mh >> 63;
+        pv[l] = mh_shifted | !(xv | ph_shifted);
+        mv[l] = ph_shifted & xv;
+        ph_out[l] = ph;
+        mh_out[l] = mh;
+    }
+}
+
+/// [`banded_pass`] of the loaded query (`m` codes), global or an infix, in up to [`LANES`]
+/// windows at once, each with its own `k`: for every lane exactly the result `banded_pass` gives
+/// (an empty window is an unused lane, `None`).
+///
+/// Each lane keeps its own band, and the blocks of a column are computed for the union of the
+/// lanes' bands, one step for all lanes per block. A lane's carries start at its own first block,
+/// and its band's state is taken at its own first and last block; the blocks a lane computes
+/// outside its band, for the others, never reach its results: those above it are never used
+/// again (a band's first block only moves down), and one below is set afresh when it joins. The
+/// rest of a column (blocks joining or leaving, the best end) is `banded_pass`'s, lane by lane.
+fn banded_pass_lanes(
+    m: usize,
+    windows: [&[u8]; LANES],
+    ks: [usize; LANES],
+    infix: bool,
+    workspace: &mut EditDistanceWorkspace,
+) -> [Option<(usize, usize)>; LANES] {
+    let kernel = lane_kernel();
+    const WORD: usize = 64;
+    let rows = m as i64;
+    let final_block = (m - 1) / WORD;
+    let score_bit = 1u64 << ((m - 1) % WORD);
+    let tail_mask = if m.is_multiple_of(WORD) {
+        u64::MAX
+    } else {
+        (1u64 << (m % WORD)) - 1
+    };
+    let bottom_row = |block: usize| m.min((block + 1) * WORD) as i64;
+    let block_rows = |block: usize| bottom_row(block) - (block * WORD) as i64;
+    let mask = |block: usize| {
+        if block == final_block {
+            tail_mask
+        } else {
+            u64::MAX
+        }
+    };
+    let out_bit = |block: usize| {
+        if block == final_block {
+            score_bit
+        } else {
+            1u64 << 63
+        }
+    };
+    let step = |ph: u64, mh: u64, block: usize| {
+        let bit = out_bit(block);
+        i64::from(ph & bit != 0) - i64::from(mh & bit != 0)
+    };
+    let rise = |pv: u64, mv: u64, block: usize| {
+        let mask = mask(block);
+        i64::from((pv & mask).count_ones()) - i64::from((mv & mask).count_ones())
+    };
+    let EditDistanceWorkspace {
+        peq,
+        lane_peq,
+        lane_positive: pv,
+        lane_negative: mv,
+        ..
+    } = workspace;
+    let lane_peq = &lane_peq[..=final_block];
+    pv.resize(final_block + 1, [0; LANES]);
+    mv.resize(final_block + 1, [0; LANES]);
+    let mut found = [None; LANES];
+    let mut lanes = [BandLane::default(); LANES];
+    for l in 0..LANES {
+        let columns = windows[l].len() as i64;
+        let k = ks[l] as i64;
+        let delta = columns - rows;
+        let (low, high) = if infix {
+            if columns == 0 || -delta > k {
+                continue;
+            }
+            (-k, delta + k)
+        } else {
+            if columns == 0 || delta.abs() > k {
+                continue;
+            }
+            let spare = (k - delta.abs()) / 2;
+            (delta.min(0) - spare, delta.max(0) + spare)
+        };
+        // Column 0 holds the row numbers; below row k + 1 no path of at most k edits starts.
+        let last = (rows.min(k + 1).max(1) - 1) as usize / WORD;
+        for block in 0..=last {
+            pv[block][l] = mask(block);
+            mv[block][l] = 0;
+        }
+        lanes[l] = BandLane {
+            columns: columns as usize,
+            k,
+            low,
+            high,
+            first: 0,
+            last,
+            top: bottom_row(0),
+            bottom: bottom_row(last),
+            best: rows,
+            best_end: 0,
+            running: true,
+            ..BandLane::default()
+        };
+    }
+    let longest = lanes.iter().map(|lane| lane.columns).max().unwrap_or(0);
+    for index in 0..longest {
+        let column = index as i64 + 1;
+        // The lanes in this column, their codes (the empty mask for the others) and the blocks
+        // where a band starts or ends.
+        let mut codes = [OTHER_BASE; LANES];
+        let mut events = [usize::MAX; 2 * LANES];
+        let mut any = false;
+        for l in 0..LANES {
+            if lanes[l].running {
+                any = true;
+                codes[l] = windows[l][index];
+                events[2 * l] = lanes[l].first;
+                events[2 * l + 1] = lanes[l].last;
+            }
+        }
+        if !any {
+            break;
+        }
+        events.sort_unstable();
+        match kernel {
+            // SAFETY: the CPU has AVX-512F and VL; `pv`, `mv` and `lane_peq` hold every block of
+            // the query.
+            #[cfg(target_arch = "x86_64")]
+            LaneKernel::Avx512 => unsafe {
+                lanes_column_avx512(pv, mv, lane_peq, &codes, &events, infix, &mut lanes)
+            },
+            // SAFETY: the CPU has AVX2; as above.
+            #[cfg(target_arch = "x86_64")]
+            LaneKernel::Avx2 => unsafe {
+                lanes_column_avx2(pv, mv, lane_peq, &codes, &events, infix, &mut lanes)
+            },
+            _ => lanes_column(pv, mv, lane_peq, &codes, &events, infix, &mut lanes),
+        }
+        for l in 0..LANES {
+            let lane = &mut lanes[l];
+            if !lane.running {
+                continue;
+            }
+            let eq_column = &peq[usize::from(codes[l])];
+            let top_step = step(lane.top_ph, lane.top_mh, lane.first);
+            let mut last_step = step(lane.ph, lane.mh, lane.last);
+            lane.top += top_step;
+            lane.bottom += last_step;
+            let (mut carry, mut shift_positive, mut shift_negative) =
+                (lane.carry, lane.shift_positive, lane.shift_negative);
+            let mut joined = false;
+            while lane.last < final_block
+                && lane.bottom <= lane.k + 1
+                && ((lane.last + 1) * WORD + 1) as i64 <= column - lane.low
+            {
+                lane.bottom = lane.bottom - last_step + block_rows(lane.last + 1);
+                lane.last += 1;
+                let (mut p, mut n) = (mask(lane.last), 0u64);
+                let (ph, mh) = myers_word(
+                    &mut p,
+                    &mut n,
+                    eq_column[lane.last],
+                    &mut carry,
+                    &mut shift_positive,
+                    &mut shift_negative,
+                );
+                pv[lane.last][l] = p;
+                mv[lane.last][l] = n;
+                last_step = step(ph, mh, lane.last);
+                lane.bottom += last_step;
+                joined = true;
+            }
+            if !joined {
+                let columns_left = lane.columns as i64 - column;
+                while lane.last > lane.first
+                    && (lane.bottom - (block_rows(lane.last) - 1) > lane.k
+                        || (!infix
+                            && lane.bottom
+                                - ((rows - bottom_row(lane.last)) - columns_left)
+                                - 2 * (block_rows(lane.last) - 1)
+                                > lane.k))
+                {
+                    lane.bottom -= rise(pv[lane.last][l], mv[lane.last][l], lane.last);
+                    lane.last -= 1;
+                }
+            }
+            if !infix || column > lane.high {
+                while lane.first < lane.last {
+                    let at = bottom_row(lane.first);
+                    let least_left = (rows - at) - (lane.columns as i64 - column);
+                    if lane.top - (WORD as i64 - 1) > lane.k
+                        || lane.top + least_left > lane.k
+                        || column - at > lane.high
+                    {
+                        lane.first += 1;
+                        lane.top += rise(pv[lane.first][l], mv[lane.first][l], lane.first);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if infix && lane.last == final_block && lane.bottom < lane.best {
+                lane.best = lane.bottom;
+                lane.best_end = column as usize;
+            }
+            if index + 1 == lane.columns {
+                lane.running = false;
+                found[l] = if infix {
+                    (lane.best <= lane.k).then_some((lane.best as usize, lane.best_end))
+                } else {
+                    (lane.last == final_block && lane.bottom <= lane.k)
+                        .then_some((lane.bottom as usize, lane.columns))
+                };
+            }
+        }
+    }
+    found
+}
+
+/// The blocks of one column of [`banded_pass_lanes`], for all lanes: from the first to
+/// the last block where a lane's band starts or ends (`events`, ascending, `usize::MAX` after
+/// them), each lane's carries set at its own first block, and its state taken at its own first
+/// and last block.
+fn lanes_column(
+    pv: &mut [[u64; LANES]],
+    mv: &mut [[u64; LANES]],
+    lane_peq: &[[u64; 8]],
+    codes: &[u8; LANES],
+    events: &[usize; 2 * LANES],
+    infix: bool,
+    lanes: &mut [BandLane; LANES],
+) {
+    let mut carry = [0u64; LANES];
+    let mut shift_positive = [0u64; LANES];
+    let mut shift_negative = [0u64; LANES];
+    let mut ph = [0u64; LANES];
+    let mut mh = [0u64; LANES];
+    let mut eq = [0u64; LANES];
+    let mut block = events[0];
+    let mut previous_event = usize::MAX;
+    for &event in events {
+        if event == usize::MAX {
+            break;
+        }
+        if event == previous_event {
+            continue;
+        }
+        previous_event = event;
+        while block <= event {
+            if block == event {
+                for (l, lane) in lanes.iter().enumerate() {
+                    if lane.running && lane.first == event {
+                        carry[l] = 0;
+                        // Above the band the row rises by one a column (the top row of an
+                        // infix stays 0).
+                        shift_positive[l] = u64::from(!(infix && event == 0));
+                        shift_negative[l] = 0;
+                    }
+                }
+            }
+            let masks = &lane_peq[block];
+            for l in 0..LANES {
+                eq[l] = masks[usize::from(codes[l] & 7)];
+            }
+            myers_lanes(
+                &mut pv[block],
+                &mut mv[block],
+                &eq,
+                &mut carry,
+                &mut shift_positive,
+                &mut shift_negative,
+                &mut ph,
+                &mut mh,
+            );
+            block += 1;
+        }
+        for (l, lane) in lanes.iter_mut().enumerate() {
+            if !lane.running {
+                continue;
+            }
+            if lane.first == event {
+                lane.top_ph = ph[l];
+                lane.top_mh = mh[l];
+            }
+            if lane.last == event {
+                lane.ph = ph[l];
+                lane.mh = mh[l];
+                lane.carry = carry[l];
+                lane.shift_positive = shift_positive[l];
+                lane.shift_negative = shift_negative[l];
+            }
+        }
+    }
+}
+
+/// [`lanes_column`] with the four lanes in one AVX2 register: the same bits.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn lanes_column_avx2(
+    pv: &mut [[u64; LANES]],
+    mv: &mut [[u64; LANES]],
+    lane_peq: &[[u64; 8]],
+    codes: &[u8; LANES],
+    events: &[usize; 2 * LANES],
+    infix: bool,
+    lanes: &mut [BandLane; LANES],
+) {
+    use std::arch::x86_64::*;
+    const _: () = assert!(LANES == 4);
+    let ones = _mm256_set1_epi64x(-1);
+    let zero = _mm256_setzero_si256();
+    let (mut carry, mut shift_positive, mut shift_negative) = (zero, zero, zero);
+    let (mut ph, mut mh) = (zero, zero);
+    let c = codes.map(|code| usize::from(code & 7));
+    let pv_ptr = pv.as_mut_ptr() as *mut __m256i;
+    let mv_ptr = mv.as_mut_ptr() as *mut __m256i;
+    let last_event = events
+        .iter()
+        .copied()
+        .filter(|&e| e != usize::MAX)
+        .max()
+        .unwrap_or(0);
+    debug_assert!(last_event < pv.len() && last_event < mv.len() && last_event < lane_peq.len());
+    let to_array = |v: __m256i| {
+        let mut out = [0u64; LANES];
+        _mm256_storeu_si256(out.as_mut_ptr() as *mut __m256i, v);
+        out
+    };
+    let mut block = events[0];
+    let mut previous_event = usize::MAX;
+    for &event in events {
+        if event == usize::MAX {
+            break;
+        }
+        if event == previous_event {
+            continue;
+        }
+        previous_event = event;
+        while block <= event {
+            if block == event && lanes.iter().any(|lane| lane.running && lane.first == event) {
+                let (mut cy, mut sp, mut sn) = (
+                    to_array(carry),
+                    to_array(shift_positive),
+                    to_array(shift_negative),
+                );
+                for (l, lane) in lanes.iter().enumerate() {
+                    if lane.running && lane.first == event {
+                        cy[l] = 0;
+                        sp[l] = u64::from(!(infix && event == 0));
+                        sn[l] = 0;
+                    }
+                }
+                carry = _mm256_loadu_si256(cy.as_ptr() as *const __m256i);
+                shift_positive = _mm256_loadu_si256(sp.as_ptr() as *const __m256i);
+                shift_negative = _mm256_loadu_si256(sn.as_ptr() as *const __m256i);
+            }
+            let masks = lane_peq.get_unchecked(block);
+            let eq = _mm256_set_epi64x(
+                *masks.get_unchecked(c[3]) as i64,
+                *masks.get_unchecked(c[2]) as i64,
+                *masks.get_unchecked(c[1]) as i64,
+                *masks.get_unchecked(c[0]) as i64,
+            );
+            let p = _mm256_loadu_si256(pv_ptr.add(block));
+            let n = _mm256_loadu_si256(mv_ptr.add(block));
+            let xv = _mm256_or_si256(eq, n);
+            let a = _mm256_and_si256(eq, p);
+            let sum = _mm256_add_epi64(a, p);
+            let out = _mm256_srli_epi64(
+                _mm256_or_si256(
+                    _mm256_and_si256(a, p),
+                    _mm256_andnot_si256(sum, _mm256_or_si256(a, p)),
+                ),
+                63,
+            );
+            let total = _mm256_add_epi64(sum, carry);
+            carry = _mm256_or_si256(out, _mm256_srli_epi64(_mm256_andnot_si256(total, sum), 63));
+            let xh = _mm256_or_si256(_mm256_xor_si256(total, p), eq);
+            ph = _mm256_or_si256(n, _mm256_xor_si256(_mm256_or_si256(xh, p), ones));
+            mh = _mm256_and_si256(p, xh);
+            let ph_shifted = _mm256_or_si256(_mm256_slli_epi64(ph, 1), shift_positive);
+            let mh_shifted = _mm256_or_si256(_mm256_slli_epi64(mh, 1), shift_negative);
+            shift_positive = _mm256_srli_epi64(ph, 63);
+            shift_negative = _mm256_srli_epi64(mh, 63);
+            _mm256_storeu_si256(
+                pv_ptr.add(block),
+                _mm256_or_si256(
+                    mh_shifted,
+                    _mm256_xor_si256(_mm256_or_si256(xv, ph_shifted), ones),
+                ),
+            );
+            _mm256_storeu_si256(mv_ptr.add(block), _mm256_and_si256(ph_shifted, xv));
+            block += 1;
+        }
+        if lanes
+            .iter()
+            .any(|lane| lane.running && (lane.first == event || lane.last == event))
+        {
+            let (ph_a, mh_a) = (to_array(ph), to_array(mh));
+            let (cy, sp, sn) = (
+                to_array(carry),
+                to_array(shift_positive),
+                to_array(shift_negative),
+            );
+            for (l, lane) in lanes.iter_mut().enumerate() {
+                if !lane.running {
+                    continue;
+                }
+                if lane.first == event {
+                    lane.top_ph = ph_a[l];
+                    lane.top_mh = mh_a[l];
+                }
+                if lane.last == event {
+                    lane.ph = ph_a[l];
+                    lane.mh = mh_a[l];
+                    lane.carry = cy[l];
+                    lane.shift_positive = sp[l];
+                    lane.shift_negative = sn[l];
+                }
+            }
+        }
+    }
+}
+
+/// [`lanes_column`] with AVX-512 instructions on the same four lanes (their 256-bit forms,
+/// AVX-512F and VL): three-input logic folds the step's pairs of boolean operations, one
+/// two-table permute picks each lane's mask by its code, and masked moves start a lane's
+/// carries. The same bits as [`lanes_column_avx2`], with about half the vector operations.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vl")]
+unsafe fn lanes_column_avx512(
+    pv: &mut [[u64; LANES]],
+    mv: &mut [[u64; LANES]],
+    lane_peq: &[[u64; 8]],
+    codes: &[u8; LANES],
+    events: &[usize; 2 * LANES],
+    infix: bool,
+    lanes: &mut [BandLane; LANES],
+) {
+    use std::arch::x86_64::*;
+    const _: () = assert!(LANES == 4);
+    // Truth tables of `_mm256_ternarylogic_epi64(a, b, c, _)`, with a, b and c as 0xF0, 0xCC
+    // and 0xAA.
+    const A: u8 = 0xF0;
+    const B: u8 = 0xCC;
+    const C: u8 = 0xAA;
+    // (a & p) | ((a | p) & !sum): the addition's carry out, in the top bit.
+    const CARRY_OUT: i32 = ((A & B) | ((A | B) & !C)) as i32;
+    // out | (sum & !total): with the carry in.
+    const OR_AND_NOT: i32 = (A | (B & !C)) as i32;
+    // (total ^ p) | eq
+    const XOR_OR: i32 = ((A ^ B) | C) as i32;
+    // n | !(xh | p), and the same form for the new vertical positive deltas.
+    const OR_NOR: i32 = (A | !(B | C)) as i32;
+    let zero = _mm256_setzero_si256();
+    let (mut carry, mut shift_positive, mut shift_negative) = (zero, zero, zero);
+    let (mut ph, mut mh) = (zero, zero);
+    // A block's eight masks are two vectors; bit 2 of a lane's code picks the second.
+    let select = _mm256_set_epi64x(
+        i64::from(codes[3] & 7),
+        i64::from(codes[2] & 7),
+        i64::from(codes[1] & 7),
+        i64::from(codes[0] & 7),
+    );
+    let pv_ptr = pv.as_mut_ptr() as *mut __m256i;
+    let mv_ptr = mv.as_mut_ptr() as *mut __m256i;
+    let peq_ptr = lane_peq.as_ptr() as *const __m256i;
+    let last_event = events
+        .iter()
+        .copied()
+        .filter(|&e| e != usize::MAX)
+        .max()
+        .unwrap_or(0);
+    debug_assert!(last_event < pv.len() && last_event < mv.len() && last_event < lane_peq.len());
+    let to_array = |v: __m256i| {
+        let mut out = [0u64; LANES];
+        _mm256_storeu_si256(out.as_mut_ptr() as *mut __m256i, v);
+        out
+    };
+    let mut block = events[0];
+    let mut previous_event = usize::MAX;
+    for &event in events {
+        if event == usize::MAX {
+            break;
+        }
+        if event == previous_event {
+            continue;
+        }
+        previous_event = event;
+        while block <= event {
+            if block == event {
+                let mut starting: __mmask8 = 0;
+                for (l, lane) in lanes.iter().enumerate() {
+                    if lane.running && lane.first == event {
+                        starting |= 1 << l;
+                    }
+                }
+                if starting != 0 {
+                    carry = _mm256_maskz_mov_epi64(!starting, carry);
+                    shift_positive = _mm256_mask_mov_epi64(
+                        shift_positive,
+                        starting,
+                        _mm256_set1_epi64x(i64::from(!(infix && event == 0))),
+                    );
+                    shift_negative = _mm256_maskz_mov_epi64(!starting, shift_negative);
+                }
+            }
+            let eq = _mm256_permutex2var_epi64(
+                _mm256_loadu_si256(peq_ptr.add(2 * block)),
+                select,
+                _mm256_loadu_si256(peq_ptr.add(2 * block + 1)),
+            );
+            let p = _mm256_loadu_si256(pv_ptr.add(block));
+            let n = _mm256_loadu_si256(mv_ptr.add(block));
+            let xv = _mm256_or_si256(eq, n);
+            let a = _mm256_and_si256(eq, p);
+            let sum = _mm256_add_epi64(a, p);
+            let out = _mm256_ternarylogic_epi64(a, p, sum, CARRY_OUT);
+            let total = _mm256_add_epi64(sum, carry);
+            carry = _mm256_srli_epi64(_mm256_ternarylogic_epi64(out, sum, total, OR_AND_NOT), 63);
+            let xh = _mm256_ternarylogic_epi64(total, p, eq, XOR_OR);
+            ph = _mm256_ternarylogic_epi64(n, xh, p, OR_NOR);
+            mh = _mm256_and_si256(p, xh);
+            let ph_shifted = _mm256_or_si256(_mm256_slli_epi64(ph, 1), shift_positive);
+            let mh_shifted = _mm256_or_si256(_mm256_slli_epi64(mh, 1), shift_negative);
+            shift_positive = _mm256_srli_epi64(ph, 63);
+            shift_negative = _mm256_srli_epi64(mh, 63);
+            _mm256_storeu_si256(
+                pv_ptr.add(block),
+                _mm256_ternarylogic_epi64(mh_shifted, xv, ph_shifted, OR_NOR),
+            );
+            _mm256_storeu_si256(mv_ptr.add(block), _mm256_and_si256(ph_shifted, xv));
+            block += 1;
+        }
+        if lanes
+            .iter()
+            .any(|lane| lane.running && (lane.first == event || lane.last == event))
+        {
+            let (ph_a, mh_a) = (to_array(ph), to_array(mh));
+            let (cy, sp, sn) = (
+                to_array(carry),
+                to_array(shift_positive),
+                to_array(shift_negative),
+            );
+            for (l, lane) in lanes.iter_mut().enumerate() {
+                if !lane.running {
+                    continue;
+                }
+                if lane.first == event {
+                    lane.top_ph = ph_a[l];
+                    lane.top_mh = mh_a[l];
+                }
+                if lane.last == event {
+                    lane.ph = ph_a[l];
+                    lane.mh = mh_a[l];
+                    lane.carry = cy[l];
+                    lane.shift_positive = sp[l];
+                    lane.shift_negative = sn[l];
+                }
+            }
+        }
+    }
+}
+
+/// The vector instructions of the long-read lanes' column step (`banded_pass_lanes`): all give
+/// the same bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaneKernel {
+    Portable,
+    Avx2,
+    Avx512,
+}
+
+/// The widest column step the CPU runs, chosen once at run time: AVX-512 (F and VL), else
+/// AVX2, else the portable one, so that one binary runs on any x86-64 machine.
+pub fn lane_kernel() -> LaneKernel {
+    static KERNEL: std::sync::OnceLock<LaneKernel> = std::sync::OnceLock::new();
+    *KERNEL.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let avx2 = std::is_x86_feature_detected!("avx2");
+            let avx512 = avx2
+                && std::is_x86_feature_detected!("avx512f")
+                && std::is_x86_feature_detected!("avx512vl");
+            if avx512 {
+                LaneKernel::Avx512
+            } else if avx2 {
+                LaneKernel::Avx2
+            } else {
+                LaneKernel::Portable
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        LaneKernel::Portable
+    })
+}
+
+/// The query masks of [`load_query_masks`], and the same by block then code for
+/// [`banded_pass_lanes`] (one cache line a block: a lane's mask is one load).
+fn load_lane_masks(query: &[u8], workspace: &mut EditDistanceWorkspace) {
+    load_query_masks(query, workspace);
+    let words = query.len().div_ceil(64);
+    workspace.lane_peq.clear();
+    workspace.lane_peq.extend((0..words).map(|w| {
+        let mut masks = [0u64; 8];
+        for (code, column) in workspace.peq.iter().enumerate() {
+            masks[code] = column[w];
+        }
+        masks
+    }));
+}
+
+/// [`banded_edit_distance`] of `query` against each of `windows` (global or an infix): the same
+/// results, exactly. Without a `hint` the first window is aligned alone (its distance sets where
+/// the others' bands start); the rest go [`LANES`] at a time ([`banded_pass_lanes`]), each
+/// lane's `k` growing on its own until its distance fits.
+fn banded_distances(
+    query: &[u8],
+    windows: &[&[u8]],
+    hint: Option<f64>,
+    infix: bool,
+    workspace: &mut EditDistanceWorkspace,
+) -> Vec<(usize, usize)> {
+    let m = query.len();
+    let mut out = vec![(0, 0); windows.len()];
+    let Some(first) = windows.first() else {
+        return out;
+    };
+    // Bands start from the largest distance per base of the windows aligned just before: the
+    // windows come best first, so the next ones are close to it or a little farther. With no
+    // hint, the first window alone finds where to start.
+    let (mut rate, skip) = match hint {
+        Some(rate) => (rate, 0),
+        None => {
+            out[0] = banded_edit_distance(query, first, infix, hint, workspace);
+            (out[0].0 as f64 / m.max(first.len()) as f64, 1)
+        }
+    };
+    if windows.len() == skip {
+        return out;
+    }
+    load_lane_masks(query, workspace);
+    // As in [`banded_edit_distance`]: no distance is below `start` or above `ceiling`.
+    let ceiling = |n: usize| if infix { m } else { m.max(n) };
+    let first_k = |n: usize, rate: f64| {
+        let start = if infix {
+            m.saturating_sub(n)
+        } else {
+            m.abs_diff(n)
+        };
+        (start.max((rate * BAND_HINT_MARGIN * m.max(n) as f64) as usize) + BAND_HINT_PAD)
+            .min(ceiling(n))
+    };
+    let mut again: Vec<(usize, usize)> = Vec::new();
+    let run = |chunk: &[(usize, usize)],
+               out: &mut Vec<(usize, usize)>,
+               again: &mut Vec<(usize, usize)>,
+               workspace: &mut EditDistanceWorkspace|
+     -> f64 {
+        if let [(i, k)] = *chunk {
+            // One window: the scalar pass (a lane pass would cost the same steps a vector each),
+            // its `k` growing as in the lanes.
+            let window = windows[i];
+            let mut k = k;
+            loop {
+                if let Some(found) = banded_pass(m, window, k, infix, workspace) {
+                    out[i] = found;
+                    return found.0 as f64 / m.max(window.len()) as f64;
+                }
+                if k >= ceiling(window.len()) {
+                    // Unreachable: no distance exceeds `ceiling`.
+                    debug_assert!(false, "a band of {k} edits failed");
+                    let codes = window.iter().copied();
+                    out[i] = if infix {
+                        infix_bitvector_edit_distance(query, codes, workspace)
+                    } else {
+                        (
+                            exact_bitvector_edit_distance(query, codes, workspace),
+                            window.len(),
+                        )
+                    };
+                    load_lane_masks(query, workspace);
+                    return out[i].0 as f64 / m.max(window.len()) as f64;
+                }
+                k = (((k as f64 * BAND_GROWTH) as usize).max(k + 1)).min(ceiling(window.len()));
+            }
+        }
+        let mut lane_windows: [&[u8]; LANES] = [&[]; LANES];
+        let mut ks = [0usize; LANES];
+        for (l, &(i, k)) in chunk.iter().enumerate() {
+            lane_windows[l] = windows[i];
+            ks[l] = k;
+        }
+        let found = banded_pass_lanes(m, lane_windows, ks, infix, workspace);
+        let mut most = 0.0f64;
+        for (l, &(i, k)) in chunk.iter().enumerate() {
+            match found[l] {
+                Some(result) => {
+                    out[i] = result;
+                    most = most.max(result.0 as f64 / m.max(windows[i].len()) as f64);
+                }
+                None if k >= ceiling(windows[i].len()) => {
+                    // Unreachable: no distance exceeds `ceiling`.
+                    debug_assert!(false, "a band of {k} edits failed");
+                    let window = windows[i].iter().copied();
+                    out[i] = if infix {
+                        infix_bitvector_edit_distance(query, window, workspace)
+                    } else {
+                        (
+                            exact_bitvector_edit_distance(query, window, workspace),
+                            windows[i].len(),
+                        )
+                    };
+                    load_lane_masks(query, workspace);
+                }
+                None => again.push((
+                    i,
+                    (((k as f64 * BAND_GROWTH) as usize).max(k + 1)).min(ceiling(windows[i].len())),
+                )),
+            }
+        }
+        most
+    };
+    // A window whose band was too narrow is aligned again before the next ones start, so that
+    // its distance (the list's distances rise as it goes) sets where their bands start.
+    let rest: Vec<usize> = (skip..windows.len()).collect();
+    for chunk in rest.chunks(LANES) {
+        let jobs: Vec<(usize, usize)> = chunk
+            .iter()
+            .map(|&i| (i, first_k(windows[i].len(), rate)))
+            .collect();
+        let mut most = run(&jobs, &mut out, &mut again, workspace);
+        while !again.is_empty() {
+            let queue = std::mem::take(&mut again);
+            for retry in queue.chunks(LANES) {
+                most = most.max(run(retry, &mut out, &mut again, workspace));
+            }
+        }
+        if most > 0.0 {
+            rate = most;
+        }
+    }
+    out
+}
+
+/// Align the read part of each of `jobs` (infix memo entries not yet computed) in its window,
+/// the entries with the same read part together ([`banded_distances`]), and store the results
+/// in the entries.
+fn align_infix_jobs(jobs: &[usize], hint: Option<f64>, edit: &mut EditDistanceWorkspace) {
+    align_memo_jobs(jobs, hint, true, edit);
+}
+
+/// [`align_infix_jobs`], global or infix. A global result is stored as the entry's identity
+/// (that of [`identity`]); returns the distance per base of the last job, as [`identity`]
+/// leaves it for the next band.
+fn align_memo_jobs(
+    jobs: &[usize],
+    mut hint: Option<f64>,
+    infix: bool,
+    edit: &mut EditDistanceWorkspace,
+) -> Option<f64> {
+    if jobs.is_empty() {
+        return None;
+    }
+    let mut entries = std::mem::take(&mut edit.memo.entries);
+    let mut done = vec![false; jobs.len()];
+    let mut results: Vec<(usize, (usize, usize))> = Vec::with_capacity(jobs.len());
+    for g in 0..jobs.len() {
+        if done[g] {
+            continue;
+        }
+        let query = &entries[jobs[g]].query;
+        let mut group: Vec<usize> = Vec::new();
+        for j in g..jobs.len() {
+            if !done[j] && entries[jobs[j]].query == *query {
+                done[j] = true;
+                group.push(jobs[j]);
+            }
+        }
+        let windows: Vec<&[u8]> = group.iter().map(|&e| entries[e].codes.as_slice()).collect();
+        let found = banded_distances(query, &windows, hint, infix, edit);
+        // The next read part's bands start from this one's last distance.
+        if let (Some(&last), Some(window)) = (found.last(), windows.last()) {
+            hint = Some(last.0 as f64 / query.len().max(window.len()) as f64);
+        }
+        results.extend(group.iter().copied().zip(found));
+    }
+    let last = jobs[jobs.len() - 1];
+    let mut last_rate = None;
+    for (at, found) in results {
+        let entry = &mut entries[at];
+        if infix {
+            entry.infix = found;
+        } else {
+            entry.identity = Some(edit_identity(entry.query.len(), entry.codes.len(), found.0));
+        }
+        if at == last {
+            last_rate = Some(found.0 as f64 / entry.query.len().max(entry.codes.len()) as f64);
+        }
+    }
+    edit.memo.entries = entries;
+    last_rate
+}
+
+/// The evaluation limit admits the candidates that this read seeds best. Seed scores of genomes
+/// that are alike along the read differ by chance (each keeps its own thinned seeds), so the
+/// genome the read is from can fall outside the limit however common it is in the sample. The
+/// best candidate of each of the first `top_n` genomes in the sample's genome order among this
+/// read's candidates (those within the score ratio) is therefore evaluated as well: these
+/// candidates, in order, those not `evaluated` already (marked as they are taken).
+fn leading_candidate_indices(
+    candidates: &[Candidate],
+    evaluated: &mut [bool],
+    index: &RuntimeIndex,
+    params: MapParams,
+    best_score: f64,
+) -> Vec<usize> {
+    let min_score = best_score * params.score_ratio;
+    let genome = |c: &Candidate| index.reference_candidate_groups(c.ref_id).terminal_taxon;
+    let mut leading: Vec<usize> = (0..candidates.len())
+        .filter(|&i| candidates[i].score as f64 >= min_score)
+        .collect();
+    leading.sort_unstable_by(|&a, &b| {
+        index
+            .reference_tie_rank(candidates[a].ref_id)
+            .cmp(&index.reference_tie_rank(candidates[b].ref_id))
+            .then_with(|| candidates[b].score.cmp(&candidates[a].score))
+            .then_with(|| a.cmp(&b))
+    });
+    let mut seen: Vec<u32> = Vec::with_capacity(params.top_n);
+    let mut out = Vec::new();
+    for i in leading {
+        let genome = genome(&candidates[i]);
+        if seen.contains(&genome) {
+            continue;
+        }
+        if seen.len() == params.top_n {
+            break;
+        }
+        seen.push(genome);
+        if std::mem::replace(&mut evaluated[i], true) {
+            continue;
+        }
+        out.push(i);
+    }
+    out
+}
+
+/// The global distances the evaluation of `primary` (candidates of one read, all evaluated) will
+/// ask [`identity`] for, computed ahead and stored in the memo: those of one read part
+/// [`LANES`] at a time. Exact: an entry holds what [`identity`] computes on the same read and
+/// reference codes, and only the speed depends on where the bands start. Only for long reads
+/// (chained intervals) whose identity is a banded global distance.
+fn prefetch_global_identities(
+    read: &CodedRead,
+    candidates: &[Candidate],
+    primary: &[usize],
+    index: &RuntimeIndex,
+    params: MapParams,
+    edit: &mut EditDistanceWorkspace,
+) {
+    if !(params.long_read_chaining
+        && params.fast_long_read_identity
+        && !params.ignore_n
+        && matches!(params.identity_mode, IdentityMode::Gapped))
+    {
+        return;
+    }
+    let mut jobs: Vec<usize> = Vec::new();
+    for &i in primary {
+        let candidate = &candidates[i];
+        let reference = index.reference(candidate.ref_id);
+        let query = read.strand(candidate.strand);
+        let Some((qs, qe, rs, re)) = chain_interval(query.len(), reference.len(), candidate, false)
+        else {
+            continue;
+        };
+        let part = &query[qs..qe];
+        // As in `identity`: the memo's banded global distance.
+        if part.is_empty() || re == rs || part.len().max(re - rs) <= 512 {
+            continue;
+        }
+        let hash = edit.memo.load(&reference, rs, re, 4, part);
+        if edit.memo.find_index(MEMO_GLOBAL, part, hash).is_some() {
+            continue;
+        }
+        let at = edit.memo.store_index(MEMO_GLOBAL, part, hash);
+        edit.memo.entries[at].fresh = true;
+        jobs.push(at);
+    }
+    let hint = edit.memo.rate;
+    if let Some(rate) = align_memo_jobs(&jobs, hint, false, edit) {
+        edit.memo.rate = Some(rate);
+    }
+}
+
+/// A long-read mapping whose identity is within this of the read's best is
+/// scored again on the best mapping's part of the read.
+const LEVEL_NEAR_IDENTITY: f64 = 0.03;
+
+/// Score the near-best mappings of a long read on the SAME part of the read (genome level,
+/// [`MapParams::level_long_reads`]).
+///
+/// Each mapping of a long read is aligned between the ends of its own seed
+/// chain, and its ends are then projected outwards on its own reference. On
+/// genomes that are identical along the read the chains still end tens of
+/// bases apart, so the same read is compared over different stretches, with
+/// different reference windows, and its identity differs between them by more
+/// than the one or two real differences between close genomes. The genome
+/// level then sees a clear winner on almost every such read, a different one
+/// each time.
+///
+/// Here the part of the read that the near-best mappings' seed chains span
+/// together is taken for all of them (without the projected ends, which on a
+/// read with unaligned ends add tens of unrelated bases to some mappings and
+/// not to others), and each is aligned to its own reference with both ends
+/// free ([`infix_bitvector_edit_distance`]) inside a window a little wider
+/// than the projection. Identical reference sequence then gives an identical
+/// result, whatever the chain. The seed-chain support leaves the score of
+/// these mappings, so that equal alignments tie and the sample's genome order
+/// decides which of them are kept. `mappings` are sorted best first. Returns
+/// that part of the read in forward coordinates.
+fn level_long_read_mappings(
+    read: &CodedRead,
+    index: &RuntimeIndex,
+    params: MapParams,
+    profile: &mut MapProfile,
+    mappings: &mut [Mapping],
+    workspace: &mut MappingWorkspace,
+) -> Option<(usize, usize)> {
+    let len = read.len();
+    let forward = |start: usize, end: usize, strand: i8| {
+        if strand == 1 {
+            (start, end)
+        } else {
+            (len.saturating_sub(end), len.saturating_sub(start))
+        }
+    };
+    let lead = mappings.first()?;
+    let (lead_from, lead_to) = forward(lead.query_start, lead.query_end, lead.strand);
+    if lead_to <= lead_from {
+        return None;
+    }
+    let near = lead.identity - LEVEL_NEAR_IDENTITY;
+    // The near-best mappings on the best mapping's part of the read.
+    let with_lead = |mapping: &Mapping| {
+        if mapping.identity < near || mapping.query_end <= mapping.query_start {
+            return None;
+        }
+        let (own_from, own_to) = forward(mapping.query_start, mapping.query_end, mapping.strand);
+        let shared = own_to.min(lead_to).saturating_sub(own_from.max(lead_from));
+        (2 * shared >= (own_to - own_from).min(lead_to - lead_from)).then_some((own_from, own_to))
+    };
+    // The part of the read that their seed chains span together: wherever one of them has
+    // seeds the read is homologous to it, and the others are aligned there too.
+    let (mut from, mut to) = (lead_from, lead_to);
+    for mapping in mappings.iter() {
+        if let Some((own_from, own_to)) = with_lead(mapping) {
+            from = from.min(own_from);
+            to = to.max(own_to);
+        }
+    }
+    let _ = &params;
+    // The near-best mappings' read parts and windows, in order. A window not aligned before for
+    // this read part (letter for letter, see `IdentityMemo`) becomes a job; the jobs are aligned
+    // together, and then every mapping takes its result in order. The bands start from the edits
+    // per base of the first job's mapping (one minus its identity): on near-identical genomes
+    // the next alignment is close to it.
+    let edit = &mut workspace.edit_distance;
+    let mut plans: Vec<(usize, usize, usize, usize, usize)> = Vec::new();
+    let mut jobs: Vec<usize> = Vec::new();
+    let mut hint: Option<f64> = None;
+    for (position, mapping) in mappings.iter().enumerate() {
+        if with_lead(mapping).is_none() {
+            continue;
+        }
+        let (mut qs, mut qe) = if mapping.strand == 1 {
+            (from, to)
+        } else {
+            (len - to, len - from)
+        };
+        let reference = index.reference(mapping.ref_index);
+        let ref_len = reference.len() as i64;
+        // Where the part of the read would start and end on this reference.
+        let mut start = i64::from(mapping.ref_start) - (mapping.query_start as i64 - qs as i64);
+        let mut end = i64::from(mapping.ref_end) + (qe as i64 - mapping.query_end as i64);
+        // A read that runs past an end of the reference is aligned up to that end.
+        if start < 0 {
+            qs = (qs as i64 - start).min(qe as i64) as usize;
+            start = 0;
+        }
+        if end > ref_len {
+            qe = (qe as i64 - (end - ref_len)).max(qs as i64) as usize;
+            end = ref_len;
+        }
+        if qe <= qs || end <= start {
+            continue;
+        }
+        let query = &read.strand(mapping.strand)[qs..qe];
+        let slack = (query.len() / 20 + 32) as i64;
+        let window_start = (start - slack).max(0) as usize;
+        let window_end = (end + slack).min(ref_len) as usize;
+        let hash = edit
+            .memo
+            .load(&reference, window_start, window_end, OTHER_BASE, query);
+        let entry = match edit.memo.find_index(MEMO_INFIX, query, hash) {
+            Some(entry) => {
+                edit.memo.hits += 1;
+                entry
+            }
+            None => {
+                hint.get_or_insert(1.0 - mapping.identity);
+                let entry = edit.memo.store_index(MEMO_INFIX, query, hash);
+                jobs.push(entry);
+                entry
+            }
+        };
+        plans.push((position, qs, qe, window_start, entry));
+    }
+    align_infix_jobs(&jobs, hint, edit);
+    for &(position, qs, qe, window_start, entry) in &plans {
+        let mapping = &mut mappings[position];
+        let (edits, ended) = edit.memo.entries[entry].infix;
+        let query_len = qe - qs;
+        profile.identity_comparisons += 1;
+        let matches = query_len.saturating_sub(edits);
+        let ident = Identity {
+            matches,
+            compared: query_len,
+            denom: query_len,
+            value: matches as f64 / query_len as f64,
+        };
+        let mapped_frac = ident.compared as f64 / len as f64;
+        let ref_end = window_start + ended;
+        mapping.query_start = qs;
+        mapping.query_end = qe;
+        mapping.ref_end = ref_end as u32;
+        mapping.ref_start = ref_end.saturating_sub(query_len).max(window_start) as u32;
+        mapping.identity = ident.value;
+        mapping.mapped_bases = ident.compared;
+        mapping.matched_bases = ident.matches;
+        mapping.score = long_read_mapping_score(0, ident, mapped_frac);
+        mapping.adjusted_score = mapping.score;
+    }
+    Some((from, to))
 }
 
 fn chain_interval(
@@ -2496,6 +4792,37 @@ fn identity(
     workspace: &mut EditDistanceWorkspace,
 ) -> Identity {
     match mode {
+        IdentityMode::Gapped if fast_long_read_identity && !ignore_n => {
+            let hash = workspace.memo.load(reference, ref_start, ref_end, 4, query);
+            if let Some(at) = workspace.memo.find_index(MEMO_GLOBAL, query, hash) {
+                let entry = &mut workspace.memo.entries[at];
+                let ident = entry.identity.expect("a global entry holds an identity");
+                if entry.fresh {
+                    entry.fresh = false;
+                } else {
+                    workspace.memo.hits += 1;
+                }
+                return ident;
+            }
+            let ident = if query.len().max(ref_end - ref_start) > 512 {
+                if query.is_empty() || ref_end == ref_start {
+                    fast_edit_identity(query, reference, ref_start, ref_end, ignore_n, workspace)
+                } else {
+                    let window = std::mem::take(&mut workspace.memo.window);
+                    let hint = workspace.memo.rate;
+                    let (edits, _) = banded_edit_distance(query, &window, false, hint, workspace);
+                    workspace.memo.rate = Some(edits as f64 / query.len().max(window.len()) as f64);
+                    workspace.memo.window = window;
+                    edit_identity(query.len(), ref_end - ref_start, edits)
+                }
+            } else {
+                // A long read's interval of equal length on both sides may
+                // still hold an insertion and a deletion that cancel.
+                gapped_alignment_identity(query, reference, ref_start, ref_end, ignore_n)
+            };
+            workspace.memo.store(MEMO_GLOBAL, query, hash).identity = Some(ident);
+            ident
+        }
         IdentityMode::Gapped => {
             if fast_long_read_identity && query.len().max(ref_end - ref_start) > 512 {
                 fast_edit_identity(query, reference, ref_start, ref_end, ignore_n, workspace)
@@ -3787,6 +6114,7 @@ fn brute_force_rescue(
                     pair_id: 0,
                     candidate_groups: index.reference_candidate_groups(ref_id),
                     candidate_boundary: CandidateBoundary::COMPLETE,
+                    tie_rank: index.reference_tie_rank(ref_id),
                 };
                 keep_better_rescue(&mut best, mapping, mate, min_insert, max_insert);
             }
@@ -3830,6 +6158,521 @@ fn set_ranks(mappings: &mut [Mapping]) {
 
 #[cfg(test)]
 mod tests {
+
+    /// A read drawn from a random reference with substitutions, insertions and deletions at
+    /// `rate`, some ambiguous codes on both, and flanks around it.
+    fn banded_case(seed: u64, len: usize, rate: f64, flank: usize) -> (Vec<u8>, Vec<u8>) {
+        banded_case_repeat(seed, len, rate, flank, 0)
+    }
+
+    /// [`banded_case`] on a tandem repeat of a unit of `unit` codes (5% of them changed), when
+    /// `unit` is not 0: cells off the read's path then stay low, as on a genome's repeats.
+    fn banded_case_repeat(
+        seed: u64,
+        len: usize,
+        rate: f64,
+        flank: usize,
+        unit: usize,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let code = |next: &mut dyn FnMut() -> u64| {
+            if next().is_multiple_of(500) {
+                4
+            } else {
+                (next() % 4) as u8
+            }
+        };
+        let pattern: Vec<u8> = (0..unit.max(1)).map(|_| code(&mut next)).collect();
+        let source: Vec<u8> = (0..len)
+            .map(|i| {
+                if unit == 0 || next() % 20 == 0 {
+                    code(&mut next)
+                } else {
+                    pattern[i % unit]
+                }
+            })
+            .collect();
+        let mut query = Vec::new();
+        for &base in &source {
+            let roll = (next() % 1_000_000) as f64 / 1_000_000.0;
+            if roll < rate / 3.0 {
+                query.push(code(&mut next));
+            } else if roll < 2.0 * rate / 3.0 {
+                query.push(base);
+                query.push(code(&mut next));
+            } else if roll >= rate {
+                query.push(base);
+            }
+        }
+        if query.is_empty() {
+            query.push(0);
+        }
+        let mut reference: Vec<u8> = (0..flank).map(|_| code(&mut next)).collect();
+        reference.extend_from_slice(&source);
+        reference.extend((0..flank).map(|_| code(&mut next)));
+        (query, reference)
+    }
+
+    #[test]
+    fn banded_edit_distance_equals_the_full_bitvectors() {
+        let mut workspace = EditDistanceWorkspace::default();
+        let mut cases = 0;
+        for seed in 1..400u64 {
+            for &(len, rate) in &[
+                (5, 0.3),
+                (63, 0.1),
+                (64, 0.05),
+                (65, 0.2),
+                (700, 0.07),
+                (2_000, 0.15),
+                (3_000, 0.5),
+            ] {
+                let len = len + (seed as usize % 7);
+                for flank in [0, 3, len / 20 + 32] {
+                    let (query, reference) = banded_case(seed * 31 + len as u64, len, rate, flank);
+                    let full = exact_bitvector_edit_distance(
+                        &query,
+                        reference.iter().copied(),
+                        &mut workspace,
+                    );
+                    let (banded, _) =
+                        banded_edit_distance(&query, &reference, false, None, &mut workspace);
+                    assert_eq!(
+                        banded, full,
+                        "global seed {seed} len {len} rate {rate} flank {flank}"
+                    );
+                    let full = infix_bitvector_edit_distance(
+                        &query,
+                        reference.iter().copied(),
+                        &mut workspace,
+                    );
+                    let banded =
+                        banded_edit_distance(&query, &reference, true, None, &mut workspace);
+                    assert_eq!(
+                        banded, full,
+                        "infix seed {seed} len {len} rate {rate} flank {flank}"
+                    );
+                    // The reverse roles: a reference shorter than the query.
+                    let full = exact_bitvector_edit_distance(
+                        &reference,
+                        query.iter().copied(),
+                        &mut workspace,
+                    );
+                    let (banded, _) =
+                        banded_edit_distance(&reference, &query, false, None, &mut workspace);
+                    assert_eq!(banded, full, "global swapped seed {seed} len {len}");
+                    let full = infix_bitvector_edit_distance(
+                        &reference,
+                        query.iter().copied(),
+                        &mut workspace,
+                    );
+                    let banded =
+                        banded_edit_distance(&reference, &query, true, None, &mut workspace);
+                    assert_eq!(banded, full, "infix swapped seed {seed} len {len}");
+                    cases += 4;
+                }
+            }
+        }
+        assert!(cases > 30_000);
+    }
+
+    /// A query and `LANES` windows around variants of its source (substitutions, indels,
+    /// different flanks): the windows of one read part on near-identical genomes.
+    fn lanes_case(seed: u64, len: usize, rate: f64, unit: usize) -> (Vec<u8>, Vec<Vec<u8>>) {
+        let (query, reference) = banded_case_repeat(seed, len, rate, len / 20 + 32, unit);
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let windows = (0..LANES)
+            .map(|l| {
+                let mut w: Vec<u8> = Vec::with_capacity(reference.len() + 16);
+                let trim_left = (next() % 40) as usize * usize::from(l % 2 == 1);
+                for &base in &reference[trim_left.min(reference.len() - 1)..] {
+                    match next() % 400 {
+                        0 => w.push((next() % 4) as u8),
+                        1 => {}
+                        2 => {
+                            w.push(base);
+                            w.push((next() % 4) as u8);
+                        }
+                        _ => w.push(base),
+                    }
+                }
+                if l == 3 && w.len() > 50 {
+                    w.truncate(w.len() - (next() % 50) as usize);
+                }
+                if w.is_empty() {
+                    w.push(0);
+                }
+                w
+            })
+            .collect();
+        (query, windows)
+    }
+
+    /// The AVX2 and AVX-512 column steps and the portable one leave the same bits: deltas,
+    /// captured states and carries, for random deltas, masks, codes (all eight) and bands (lanes
+    /// out, lanes sharing blocks).
+    #[test]
+    fn lanes_column_paths_agree() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if !std::is_x86_feature_detected!("avx2") {
+                return;
+            }
+            let avx512 = std::is_x86_feature_detected!("avx512f")
+                && std::is_x86_feature_detected!("avx512vl");
+            let mut state = 0x2545_F491_4F6C_DD1Du64;
+            let mut next = move || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state
+            };
+            for case in 0..4000 {
+                let blocks = 1 + (next() % 12) as usize;
+                let pv0: Vec<[u64; LANES]> = (0..blocks)
+                    .map(|_| [next(), next(), next(), next()])
+                    .collect();
+                let mv0: Vec<[u64; LANES]> =
+                    pv0.iter().map(|words| words.map(|w| next() & !w)).collect();
+                let lane_peq: Vec<[u64; 8]> = (0..blocks)
+                    .map(|_| {
+                        let mut masks = [0u64; 8];
+                        for mask in masks.iter_mut() {
+                            *mask = next();
+                        }
+                        masks
+                    })
+                    .collect();
+                let mut lanes = [BandLane::default(); LANES];
+                let mut codes = [OTHER_BASE; LANES];
+                let mut events = [usize::MAX; 2 * LANES];
+                for l in 0..LANES {
+                    if l == 0 || next() % 4 != 0 {
+                        let a = (next() % blocks as u64) as usize;
+                        let b = (next() % blocks as u64) as usize;
+                        lanes[l].running = true;
+                        lanes[l].first = a.min(b);
+                        lanes[l].last = a.max(b);
+                        codes[l] = (next() % 8) as u8;
+                        events[2 * l] = lanes[l].first;
+                        events[2 * l + 1] = lanes[l].last;
+                    }
+                }
+                events.sort_unstable();
+                let infix = case % 2 == 0;
+                let (mut pv_a, mut mv_a, mut lanes_a) = (pv0.clone(), mv0.clone(), lanes);
+                let (mut pv_b, mut mv_b, mut lanes_b) = (pv0.clone(), mv0.clone(), lanes);
+                lanes_column(
+                    &mut pv_a,
+                    &mut mv_a,
+                    &lane_peq,
+                    &codes,
+                    &events,
+                    infix,
+                    &mut lanes_a,
+                );
+                // SAFETY: AVX2 was detected above; every event lies inside the blocks.
+                unsafe {
+                    lanes_column_avx2(
+                        &mut pv_b,
+                        &mut mv_b,
+                        &lane_peq,
+                        &codes,
+                        &events,
+                        infix,
+                        &mut lanes_b,
+                    )
+                };
+                assert_eq!(pv_a, pv_b, "case {case}");
+                assert_eq!(mv_a, mv_b, "case {case}");
+                let captured = |lane: &BandLane| {
+                    (
+                        lane.top_ph,
+                        lane.top_mh,
+                        lane.ph,
+                        lane.mh,
+                        lane.carry,
+                        lane.shift_positive,
+                        lane.shift_negative,
+                    )
+                };
+                for l in 0..LANES {
+                    assert_eq!(
+                        captured(&lanes_a[l]),
+                        captured(&lanes_b[l]),
+                        "case {case} lane {l}"
+                    );
+                }
+                if avx512 {
+                    let (mut pv_c, mut mv_c, mut lanes_c) = (pv0.clone(), mv0.clone(), lanes);
+                    // SAFETY: AVX-512F and VL were detected above; as above.
+                    unsafe {
+                        lanes_column_avx512(
+                            &mut pv_c,
+                            &mut mv_c,
+                            &lane_peq,
+                            &codes,
+                            &events,
+                            infix,
+                            &mut lanes_c,
+                        )
+                    };
+                    assert_eq!(pv_a, pv_c, "avx512 case {case}");
+                    assert_eq!(mv_a, mv_c, "avx512 case {case}");
+                    for l in 0..LANES {
+                        assert_eq!(
+                            captured(&lanes_a[l]),
+                            captured(&lanes_c[l]),
+                            "avx512 case {case} lane {l}"
+                        );
+                    }
+                }
+            }
+            eprintln!(
+                "lanes_column_paths_agree: AVX-512 path {}",
+                if avx512 { "checked" } else { "not on this CPU" }
+            );
+        }
+    }
+
+    /// A query and `LANES` copies of it with substitutions and indels at `rate` (the windows
+    /// of a global alignment: the read part's interval on near-identical genomes).
+    fn lanes_global_case(seed: u64, len: usize, rate: f64) -> (Vec<u8>, Vec<Vec<u8>>) {
+        let mut state = seed.wrapping_mul(0xD134_2543_DE82_EF95) | 1;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let query: Vec<u8> = (0..len).map(|_| (next() % 4) as u8).collect();
+        let windows = (0..LANES)
+            .map(|l| {
+                let lane_rate = rate * (0.5 + 0.4 * l as f64);
+                let mut w = Vec::with_capacity(len + 16);
+                for &base in &query {
+                    let roll = (next() % 1_000_000) as f64 / 1_000_000.0;
+                    if roll < lane_rate / 3.0 {
+                        w.push((base + 1 + (next() % 3) as u8) % 4);
+                    } else if roll < 2.0 * lane_rate / 3.0 {
+                    } else if roll < lane_rate {
+                        w.push(base);
+                        w.push((next() % 4) as u8);
+                    } else {
+                        w.push(base);
+                    }
+                }
+                if w.is_empty() {
+                    w.push(0);
+                }
+                w
+            })
+            .collect();
+        (query, windows)
+    }
+
+    /// The lanes give each window what [`banded_pass`] gives it, for every `k`, in both modes;
+    /// the driver gives the exact distances.
+    fn check_lanes(
+        query: &[u8],
+        windows: &[Vec<u8>],
+        infix: bool,
+        label: &str,
+        workspace: &mut EditDistanceWorkspace,
+    ) -> usize {
+        let m = query.len();
+        let exact: Vec<(usize, usize)> = windows
+            .iter()
+            .map(|w| {
+                if infix {
+                    infix_bitvector_edit_distance(query, w.iter().copied(), workspace)
+                } else {
+                    (
+                        exact_bitvector_edit_distance(query, w.iter().copied(), workspace),
+                        w.len(),
+                    )
+                }
+            })
+            .collect();
+        let most = |l: usize| if infix { m } else { m.max(windows[l].len()) };
+        let mut cases = 0;
+        // Every k from far too small to the most, the same for all lanes and mixed.
+        for &scale in &[0.3, 0.8, 0.95, 1.0, 1.05, 1.5, 3.0] {
+            for mixed in [false, true] {
+                let ks: [usize; LANES] = std::array::from_fn(|l| {
+                    let f = if mixed {
+                        scale * (0.7 + 0.25 * l as f64)
+                    } else {
+                        scale
+                    };
+                    ((exact[l].0 as f64 * f) as usize).min(most(l))
+                });
+                load_lane_masks(query, workspace);
+                let lanes = banded_pass_lanes(
+                    m,
+                    std::array::from_fn(|l| windows[l].as_slice()),
+                    ks,
+                    infix,
+                    workspace,
+                );
+                for l in 0..LANES {
+                    load_query_masks(query, workspace);
+                    let scalar = banded_pass(m, &windows[l], ks[l], infix, workspace);
+                    assert_eq!(lanes[l], scalar, "{label} lane {l} k {}", ks[l]);
+                    if let Some(found) = scalar {
+                        assert_eq!(found, exact[l], "{label} lane {l}");
+                    }
+                    cases += 1;
+                }
+            }
+        }
+        // Fewer windows than lanes, and the batch driver.
+        load_lane_masks(query, workspace);
+        let two = banded_pass_lanes(
+            m,
+            [windows[0].as_slice(), &[], windows[2].as_slice(), &[]],
+            [most(0), m, most(2), m],
+            infix,
+            workspace,
+        );
+        assert_eq!(two, [Some(exact[0]), None, Some(exact[2]), None], "{label}");
+        // Window counts that leave a batch of one (the scalar pass), with and without a hint.
+        let all_refs: Vec<&[u8]> = windows
+            .iter()
+            .chain(windows.iter())
+            .map(|w| w.as_slice())
+            .collect();
+        for count in [1, 2, 5, 2 * LANES] {
+            let refs = &all_refs[..count];
+            for hint in [None, Some(0.0), Some(0.05), Some(0.5)] {
+                let all = banded_distances(query, refs, hint, infix, workspace);
+                for (i, found) in all.iter().enumerate() {
+                    assert_eq!(
+                        *found,
+                        exact[i % LANES],
+                        "{label} driver {count} window {i} hint {hint:?}"
+                    );
+                }
+            }
+        }
+        cases
+    }
+
+    #[test]
+    fn lanes_give_each_window_the_scalar_pass() {
+        let mut workspace = EditDistanceWorkspace::default();
+        let mut cases = 0;
+        for seed in 1..160u64 {
+            for &(len, rate, unit) in &[
+                (40, 0.2, 0),
+                (64, 0.1, 0),
+                (130, 0.15, 0),
+                (700, 0.08, 0),
+                (1_500, 0.12, 0),
+                (2_000, 0.2, 3),
+                (900, 0.1, 64),
+            ] {
+                let (query, windows) = lanes_case(seed * 17 + len as u64, len, rate, unit);
+                for infix in [true, false] {
+                    let label = format!("flanked seed {seed} len {len} unit {unit} infix {infix}");
+                    cases += check_lanes(&query, &windows, infix, &label, &mut workspace);
+                }
+            }
+            for &(len, rate) in &[
+                (50, 0.2),
+                (64, 0.05),
+                (129, 0.1),
+                (600, 0.12),
+                (1_000, 0.03),
+                (2_500, 0.15),
+            ] {
+                let (query, windows) = lanes_global_case(seed * 31 + len as u64, len, rate);
+                for infix in [false, true] {
+                    let label = format!("copies seed {seed} len {len} infix {infix}");
+                    cases += check_lanes(&query, &windows, infix, &label, &mut workspace);
+                }
+            }
+        }
+        assert!(cases > 40_000);
+    }
+
+    #[test]
+    fn banded_edit_distance_is_exact_with_any_hint() {
+        let mut workspace = EditDistanceWorkspace::default();
+        for seed in 1..200u64 {
+            for &(len, rate, unit) in &[
+                (70, 0.1, 0),
+                (900, 0.08, 0),
+                (2_000, 0.2, 0),
+                (1_500, 0.1, 3),
+            ] {
+                let (query, reference) =
+                    banded_case_repeat(seed * 13 + len as u64, len, rate, len / 20 + 32, unit);
+                let global = exact_bitvector_edit_distance(
+                    &query,
+                    reference.iter().copied(),
+                    &mut workspace,
+                );
+                let infix = infix_bitvector_edit_distance(
+                    &query,
+                    reference.iter().copied(),
+                    &mut workspace,
+                );
+                for hint in [0.0, 0.01, 0.05, 0.1, 0.3, 0.9, 2.0] {
+                    let (banded, _) =
+                        banded_edit_distance(&query, &reference, false, Some(hint), &mut workspace);
+                    assert_eq!(banded, global, "global seed {seed} len {len} hint {hint}");
+                    let banded =
+                        banded_edit_distance(&query, &reference, true, Some(hint), &mut workspace);
+                    assert_eq!(banded, infix, "infix seed {seed} len {len} hint {hint}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn banded_edit_distance_equals_the_full_bitvectors_on_repeats() {
+        let mut workspace = EditDistanceWorkspace::default();
+        for seed in 1..300u64 {
+            for &(len, rate) in &[(40, 0.2), (130, 0.1), (900, 0.08), (2_500, 0.15)] {
+                for unit in [1, 2, 3, 7, 64, 100] {
+                    for flank in [0, len / 20 + 32] {
+                        let (query, reference) =
+                            banded_case_repeat(seed * 7 + unit as u64, len, rate, flank, unit);
+                        for (a, b) in [(&query, &reference), (&reference, &query)] {
+                            let full =
+                                exact_bitvector_edit_distance(a, b.iter().copied(), &mut workspace);
+                            let (banded, _) =
+                                banded_edit_distance(a, b, false, None, &mut workspace);
+                            assert_eq!(
+                                banded, full,
+                                "global seed {seed} len {len} unit {unit} flank {flank}"
+                            );
+                            let full =
+                                infix_bitvector_edit_distance(a, b.iter().copied(), &mut workspace);
+                            let banded = banded_edit_distance(a, b, true, None, &mut workspace);
+                            assert_eq!(
+                                banded, full,
+                                "infix seed {seed} len {len} unit {unit} flank {flank}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
     use super::*;
     use crate::seeds::seeds;
     use crate::{
@@ -4010,6 +6853,7 @@ mod tests {
             query_seed_stride: 1,
             long_read_rescue: false,
             long_read_rescue_limit: None,
+            level_long_reads: false,
         }
     }
 
@@ -4448,6 +7292,7 @@ mod tests {
                 query_seed_stride: 1,
                 long_read_rescue: false,
                 long_read_rescue_limit: None,
+                level_long_reads: false,
             },
             &mut profile,
         );
@@ -4484,6 +7329,7 @@ mod tests {
                 query_seed_stride: 1,
                 long_read_rescue: true,
                 long_read_rescue_limit: None,
+                level_long_reads: false,
             },
             &mut profile,
         );
@@ -4519,6 +7365,126 @@ mod tests {
             (candidate.query_seed_start, candidate.ref_seed_start),
             (0, 1000)
         );
+    }
+
+    /// The look-back of [`chain_anchors`] stops early only where no earlier anchor can be taken:
+    /// on random anchor sets (collinear runs with indels, repeat copies, anchors sharing a read
+    /// position, noise) its chain is that of the full look-back of up to 128 anchors.
+    #[test]
+    fn chain_look_back_stops_without_changing_the_chain() {
+        fn full_look_back(anchors: &[Anchor], k: usize, read_len: usize) -> Option<Candidate> {
+            let mut anchors = anchors.to_vec();
+            anchors.sort_unstable_by_key(|anchor| (anchor.q, anchor.r));
+            anchors.dedup();
+            let n = anchors.len();
+            let max_gap = read_len.saturating_mul(2).clamp(2_000, 50_000) as u32;
+            let mut scores = vec![k as i64; n];
+            let mut lengths = vec![1usize; n];
+            let mut predecessors = vec![None; n];
+            let mut best = 0usize;
+            for i in 0..n {
+                for j in (i.saturating_sub(128)..i).rev() {
+                    let (a, b) = (anchors[j], anchors[i]);
+                    if a.q >= b.q || a.r >= b.r {
+                        continue;
+                    }
+                    let (dq, dr) = (b.q - a.q, b.r - a.r);
+                    if dq > max_gap {
+                        break;
+                    }
+                    if dr > max_gap {
+                        continue;
+                    }
+                    let step = k as i64 - (dq.abs_diff(dr) as i64 / 4 + dq.max(dr) as i64 / 5000);
+                    if step > 0 && scores[j] + step > scores[i] {
+                        scores[i] = scores[j] + step;
+                        lengths[i] = lengths[j] + 1;
+                        predecessors[i] = Some(j);
+                    }
+                }
+                if scores[i] > scores[best]
+                    || (scores[i] == scores[best] && lengths[i] > lengths[best])
+                {
+                    best = i;
+                }
+            }
+            let mut chain = Vec::new();
+            let mut cursor = Some(best);
+            while let Some(i) = cursor {
+                chain.push(anchors[i]);
+                cursor = predecessors[i];
+            }
+            chain.reverse();
+            let (first, last) = (chain[0], chain[chain.len() - 1]);
+            let (qs, qe) = (first.q as usize, (last.q as usize + k).min(read_len));
+            let (rs, re) = (first.r as usize, last.r as usize + k);
+            let diag_sum: i128 = chain
+                .iter()
+                .map(|a| i128::from(a.r) - i128::from(a.q))
+                .sum();
+            let (q_span, r_span) = ((qe - qs) as i64, (re - rs) as i64);
+            let bonus = q_span.min(r_span).min(read_len as i64);
+            Some(Candidate {
+                ref_id: 0,
+                strand: 1,
+                diag: (diag_sum / chain.len() as i128) as i64,
+                seed_count: chain.len(),
+                score: scores[best] + bonus / 8 - (q_span - r_span).abs() / 4,
+                query_seed_start: qs,
+                query_seed_end: qe,
+                ref_seed_start: rs,
+                ref_seed_end: re,
+            })
+        }
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = |below: u32| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % u64::from(below)) as u32
+        };
+        let key = ChainKey {
+            ref_id: 0,
+            strand: 1,
+        };
+        for _ in 0..3_000 {
+            let read_len = 500 + next(12_000) as usize;
+            let mut anchors = Vec::new();
+            for _ in 0..1 + next(3) {
+                // A collinear run, then a copy of part of it elsewhere (a repeat).
+                let (mut q, mut r) = (next(read_len as u32 / 2), 1_000 + next(100_000));
+                let mut run = Vec::new();
+                while (q as usize) < read_len {
+                    run.push(Anchor { q, r });
+                    let dq = 1 + next(45);
+                    let indel = match next(10) {
+                        0 => next(40) as i64 - 20,
+                        1..=3 => next(7) as i64 - 3,
+                        _ => 0,
+                    };
+                    q += dq;
+                    r = (i64::from(r) + i64::from(dq) + indel).max(0) as u32;
+                }
+                let copy = next(60_000) + 3_000;
+                let from = next(run.len() as u32 + 1) as usize;
+                let to = (from + next(80) as usize).min(run.len());
+                anchors.extend(run[from..to].iter().map(|a| Anchor {
+                    q: a.q,
+                    r: a.r + copy,
+                }));
+                anchors.extend(run);
+            }
+            for _ in 0..next(60) {
+                anchors.push(Anchor {
+                    q: next(read_len as u32),
+                    r: next(200_000),
+                });
+            }
+            let expected = full_look_back(&anchors, 16, read_len);
+            let mut mine = anchors.clone();
+            let got = chain_anchors(key, &mut mine, 16, read_len, 1);
+            assert_eq!(format!("{got:?}"), format!("{expected:?}"));
+        }
     }
 
     #[test]
@@ -4644,6 +7610,7 @@ mod tests {
             query_seed_stride: 1,
             long_read_rescue: true,
             long_read_rescue_limit: None,
+            level_long_reads: false,
         };
 
         let mut default_profile = MapProfile::default();
@@ -5059,6 +8026,386 @@ mod tests {
         )
     }
 
+    /// Two species: "a" (counted) and "b", a copy of "a" with three substitutions near its end.
+    fn pileup_index(fragment: &[u8]) -> RuntimeIndex {
+        let mut other = fragment.to_vec();
+        for position in [220, 250, 280] {
+            other[position] = substitute(other[position]);
+        }
+        let mut index = rescue_runtime_index(&[("a", fragment), ("b", &other)]);
+        index
+            .set_reference_candidate_groups(vec![
+                ReferenceCandidateGroups::new(1, 0),
+                ReferenceCandidateGroups::new(2, 1),
+            ])
+            .expect("two references");
+        index
+            .set_pileup_references(vec![0, NOT_COUNTED])
+            .expect("two references");
+        index
+    }
+
+    fn substitute(base: u8) -> u8 {
+        match base {
+            b'A' => b'C',
+            b'C' => b'G',
+            b'G' => b'T',
+            _ => b'A',
+        }
+    }
+
+    fn code_of(base: u8) -> u8 {
+        base_code(base).expect("A, C, G or T")
+    }
+
+    #[test]
+    fn a_read_on_the_counted_genome_adds_its_stretch_and_differences() {
+        let fragment = deterministic_read(300);
+        let index = pileup_index(&fragment);
+        let mut read = fragment[50..200].to_vec();
+        read[50] = substitute(read[50]);
+        read[70] = b'N';
+        let mut workspace = MappingWorkspace::default();
+        let mut profile = MapProfile::default();
+        let mappings = map_read_with_workspace(
+            "r",
+            &read,
+            &index,
+            short_test_params(),
+            &mut profile,
+            &mut workspace,
+        );
+        assert_eq!(mappings[0].ref_id, "a", "{mappings:?}");
+        let pileup = workspace.take_pileup();
+        assert_eq!(
+            pileup.stretches,
+            vec![PileupStretch {
+                ref_id: 0,
+                ref_start: 50,
+                len: 150,
+                differences_end: 2
+            }]
+        );
+        assert_eq!(
+            pileup.differences,
+            vec![(100, code_of(read[50])), (120, PILEUP_NO_BASE)]
+        );
+        assert!(
+            workspace.take_pileup().is_empty(),
+            "taking the pileup empties it"
+        );
+
+        // The reverse strand gives the same stretch and the base of the forward strand.
+        let reverse = revcomp(&read);
+        map_read_with_workspace(
+            "r",
+            &reverse,
+            &index,
+            short_test_params(),
+            &mut profile,
+            &mut workspace,
+        );
+        assert_eq!(workspace.take_pileup(), pileup);
+    }
+
+    #[test]
+    fn bases_below_the_quality_cutoff_are_not_read() {
+        let fragment = deterministic_read(300);
+        let mut index = pileup_index(&fragment);
+        index.set_pileup_min_base_quality(20);
+        let mut read = fragment[50..200].to_vec();
+        read[50] = substitute(read[50]);
+        read[60] = substitute(read[60]);
+        // Read positions 60 (a difference) and 90 (agreeing) are Q2; the rest Q40.
+        let mut qualities = vec![b'I'; read.len()];
+        qualities[60] = b'#';
+        qualities[90] = b'#';
+        let mut workspace = MappingWorkspace::default();
+        let mut profile = MapProfile::default();
+        let expected = vec![
+            (100, code_of(read[50])),
+            (110, PILEUP_NO_BASE),
+            (140, PILEUP_NO_BASE),
+        ];
+        map_read_with_qualities(
+            "r",
+            &read,
+            &qualities,
+            &index,
+            short_test_params(),
+            &mut profile,
+            &mut workspace,
+        );
+        assert_eq!(workspace.take_pileup().differences, expected);
+
+        // On the reverse strand the qualities run the other way and mark the same bases.
+        let reverse = revcomp(&read);
+        let reverse_qualities: Vec<u8> = qualities.iter().rev().copied().collect();
+        map_read_with_qualities(
+            "r",
+            &reverse,
+            &reverse_qualities,
+            &index,
+            short_test_params(),
+            &mut profile,
+            &mut workspace,
+        );
+        assert_eq!(workspace.take_pileup().differences, expected);
+
+        // Without qualities, or with the cutoff at 0, every base counts.
+        let all = vec![(100, code_of(read[50])), (110, code_of(read[60]))];
+        map_read_with_workspace(
+            "r",
+            &read,
+            &index,
+            short_test_params(),
+            &mut profile,
+            &mut workspace,
+        );
+        assert_eq!(workspace.take_pileup().differences, all);
+        index.set_pileup_min_base_quality(0);
+        map_read_with_qualities(
+            "r",
+            &read,
+            &qualities,
+            &index,
+            short_test_params(),
+            &mut profile,
+            &mut workspace,
+        );
+        assert_eq!(workspace.take_pileup().differences, all);
+    }
+
+    #[test]
+    fn a_read_of_another_species_adds_nothing() {
+        let fragment = deterministic_read(300);
+        let index = pileup_index(&fragment);
+        let mut read = fragment[150..300].to_vec();
+        for position in [220, 250, 280] {
+            read[position - 150] = substitute(read[position - 150]);
+        }
+        let mut workspace = MappingWorkspace::default();
+        let mut profile = MapProfile::default();
+        let mappings = map_read_with_workspace(
+            "r",
+            &read,
+            &index,
+            short_test_params(),
+            &mut profile,
+            &mut workspace,
+        );
+        assert_eq!(mappings[0].ref_id, "b", "{mappings:?}");
+        assert!(workspace.take_pileup().is_empty());
+    }
+
+    #[test]
+    fn a_stretch_that_stops_at_a_deletion_records_the_stop() {
+        let fragment = deterministic_read(300);
+        let index = pileup_index(&fragment);
+        // The read lacks base 120 of "a": one side of the deletion is read out of frame.
+        let read: Vec<u8> = [&fragment[50..120], &fragment[121..200]].concat();
+        let mut workspace = MappingWorkspace::default();
+        let mut profile = MapProfile::default();
+        let mappings = map_read_with_workspace(
+            "r",
+            &read,
+            &index,
+            short_test_params(),
+            &mut profile,
+            &mut workspace,
+        );
+        assert_eq!(mappings[0].ref_id, "a", "{mappings:?}");
+        let pileup = workspace.take_pileup();
+        assert_eq!(pileup.stops.len(), 1, "{pileup:?}");
+        let stop = pileup.stops[0];
+        let (start, end) = pileup
+            .stretches
+            .first()
+            .map_or((stop.position, stop.position), |s| {
+                (s.ref_start, s.ref_start + s.len)
+            });
+        if stop.right {
+            assert!((120..=170).contains(&stop.position), "{stop:?}");
+            assert_eq!(stop.position, end);
+        } else {
+            assert!((70..=121).contains(&stop.position), "{stop:?}");
+            assert_eq!(stop.position, start);
+        }
+
+        // A read without the deletion runs to its ends: no stop.
+        map_read_with_workspace(
+            "r",
+            &fragment[50..200],
+            &index,
+            short_test_params(),
+            &mut profile,
+            &mut workspace,
+        );
+        assert!(workspace.take_pileup().stops.is_empty());
+    }
+
+    #[test]
+    fn a_stopped_stretch_is_cut_back_to_its_first_mismatch_on_request() {
+        let fragment = deterministic_read(300);
+        let mut index = pileup_index(&fragment);
+        // The read lacks base 120 of "a"; it differs truly at 60 and 190, far from the deletion.
+        let mut read: Vec<u8> = [&fragment[50..120], &fragment[121..200]].concat();
+        let last = read.len() - 10;
+        read[10] = substitute(read[10]);
+        read[last] = substitute(read[last]);
+        let map = |index: &RuntimeIndex| {
+            let mut workspace = MappingWorkspace::default();
+            let mut profile = MapProfile::default();
+            map_read_with_workspace(
+                "r",
+                &read,
+                index,
+                short_test_params(),
+                &mut profile,
+                &mut workspace,
+            );
+            workspace.take_pileup()
+        };
+        let uncut = map(&index);
+        index.set_pileup_stop_trim(50);
+        let cut = map(&index);
+        assert_eq!(cut.stops, uncut.stops);
+        let stop = cut.stops[0];
+        let (before, after) = (uncut.stretches[0], cut.stretches[0]);
+        // The out-of-frame bases between the deletion and the stop are gone, with their
+        // differences; the true difference on the read's other side stays.
+        if stop.right {
+            assert_eq!(after.ref_start, before.ref_start);
+            assert!(after.ref_start + after.len <= 121, "{after:?}");
+            assert_eq!(cut.differences_of(0), &[(60, code_of(read[10]))]);
+        } else {
+            assert_eq!(after.ref_start + after.len, before.ref_start + before.len);
+            assert!(after.ref_start >= 120, "{after:?}");
+            assert_eq!(cut.differences_of(0), &[(190, code_of(read[last]))]);
+        }
+        assert!(uncut.differences_of(0).len() > cut.differences_of(0).len());
+    }
+
+    #[test]
+    fn counted_candidates_are_the_first_best_of_each_genome_in_the_order_genomes_come() {
+        // Reads of 0 to 400 candidates on 300 references, two thirds of them counted, on 60
+        // genomes, with scores of few values (many ties): the candidates chosen must be those
+        // that a search of the genomes found before chooses, and the places must be left empty
+        // for the next read.
+        let genome_of_reference = (0..300u32)
+            .map(|r| (r % 3 != 0).then_some(r % 60))
+            .collect::<Vec<_>>();
+        let genome_of = |reference: u32| genome_of_reference[reference as usize];
+        let by_search = |candidates: &[Candidate]| {
+            let mut best: Vec<(u32, Candidate)> = Vec::new();
+            for candidate in candidates {
+                let Some(genome) = genome_of(candidate.ref_id) else {
+                    continue;
+                };
+                match best.iter_mut().find(|(counted, _)| *counted == genome) {
+                    Some((_, kept)) if kept.score >= candidate.score => {}
+                    Some((_, kept)) => *kept = *candidate,
+                    None => best.push((genome, *candidate)),
+                }
+            }
+            best.into_iter()
+                .map(|(_, candidate)| candidate)
+                .collect::<Vec<_>>()
+        };
+        let mut state = 0x853c_49e6_748f_ea9b_u64;
+        let mut next = |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % below
+        };
+        let mut places = Vec::new();
+        for read in 0..500 {
+            let candidates = (0..next(401))
+                .map(|seed| Candidate {
+                    ref_id: next(300) as u32,
+                    strand: if next(2) == 0 { 1 } else { -1 },
+                    diag: next(1_000) as i64,
+                    seed_count: seed as usize,
+                    score: next(4) as i64 * 10,
+                    query_seed_start: 0,
+                    query_seed_end: 0,
+                    ref_seed_start: 0,
+                    ref_seed_end: 0,
+                })
+                .collect::<Vec<_>>();
+            let chosen = counted_candidates(&candidates, genome_of, &mut places);
+            let expected = by_search(&candidates);
+            let key = |c: &Candidate| (c.ref_id, c.strand, c.diag, c.seed_count, c.score);
+            assert_eq!(
+                chosen.iter().map(key).collect::<Vec<_>>(),
+                expected.iter().map(key).collect::<Vec<_>>(),
+                "read {read}"
+            );
+            assert!(places.iter().all(|&place| place == NO_PLACE), "read {read}");
+        }
+        assert_eq!(places.len(), 60);
+    }
+
+    #[test]
+    fn a_read_counts_on_every_counted_genome_of_its_species() {
+        // "a" and "a2", two genomes of one species, both counted; "a2" has two substitutions
+        // under the read.
+        let fragment = deterministic_read(300);
+        let mut other = fragment.clone();
+        for position in [100, 150] {
+            other[position] = substitute(other[position]);
+        }
+        let mut index = rescue_runtime_index(&[("a", &fragment), ("a2", &other)]);
+        index
+            .set_reference_candidate_groups(vec![
+                ReferenceCandidateGroups::new(1, 0),
+                ReferenceCandidateGroups::new(1, 1),
+            ])
+            .expect("two references");
+        index
+            .set_pileup_references(vec![0, 1])
+            .expect("two references");
+        let mut workspace = MappingWorkspace::default();
+        let mut profile = MapProfile::default();
+        let mappings = map_read_with_workspace(
+            "r",
+            &fragment[50..200],
+            &index,
+            short_test_params(),
+            &mut profile,
+            &mut workspace,
+        );
+        assert_eq!(mappings[0].ref_id, "a", "{mappings:?}");
+        let pileup = workspace.take_pileup();
+        let mut stretches: Vec<(u32, u32, u32, usize)> = pileup
+            .stretches
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.ref_id, s.ref_start, s.len, pileup.differences_of(i).len()))
+            .collect();
+        stretches.sort_unstable();
+        assert_eq!(stretches, vec![(0, 50, 150, 0), (1, 50, 150, 2)]);
+    }
+
+    #[test]
+    fn nothing_is_counted_without_pileup_references() {
+        let fragment = deterministic_read(300);
+        let index = rescue_runtime_index(&[("a", &fragment)]);
+        let mut workspace = MappingWorkspace::default();
+        let mut profile = MapProfile::default();
+        map_read_with_workspace(
+            "r",
+            &fragment[50..200],
+            &index,
+            short_test_params(),
+            &mut profile,
+            &mut workspace,
+        );
+        assert!(!index.counts_pileup());
+        assert!(workspace.take_pileup().is_empty());
+    }
+
     #[test]
     fn competing_taxon_is_rescued_when_its_pair_is_as_good() {
         let fragment = deterministic_read(300);
@@ -5342,6 +8689,7 @@ mod tests {
             query_seed_stride: 1,
             long_read_rescue: true,
             long_read_rescue_limit: None,
+            level_long_reads: false,
         };
         let aligned = |compared, value| Identity {
             matches: compared,
@@ -5393,6 +8741,7 @@ mod tests {
             query_seed_stride: 1,
             long_read_rescue: true,
             long_read_rescue_limit: None,
+            level_long_reads: false,
         };
         let mut index = rescue_runtime_index(&[("gene", &gene)]);
         // As a genome sequence it holds too little of the read.
@@ -5450,6 +8799,7 @@ mod tests {
             query_seed_stride: 1,
             long_read_rescue: true,
             long_read_rescue_limit: None,
+            level_long_reads: false,
         };
         let mut profile = MapProfile::default();
         // A genome along the whole read keeps the read one part, where the
@@ -6082,6 +9432,7 @@ mod tests {
             query_seed_stride: 1,
             long_read_rescue: true,
             long_read_rescue_limit: None,
+            level_long_reads: false,
         }
     }
 
@@ -6121,6 +9472,7 @@ mod tests {
             pair_id: 0,
             candidate_groups: ReferenceCandidateGroups::new(1, 1),
             candidate_boundary: CandidateBoundary::COMPLETE,
+            tie_rank: 0,
         }
     }
 

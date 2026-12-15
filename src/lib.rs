@@ -483,6 +483,15 @@ impl MetaxApp {
                 self.config.threads
             );
         }
+        log::info!(
+            target: "MAPPER",
+            "Alignment vectors: {}.",
+            match metam::mapper::lane_kernel() {
+                metam::mapper::LaneKernel::Avx512 => "AVX-512",
+                metam::mapper::LaneKernel::Avx2 => "AVX2 (no AVX-512 on this CPU)",
+                metam::mapper::LaneKernel::Portable => "portable (no AVX2 on this CPU)",
+            }
+        );
         if self.config.stream_mappings {
             return Ok(PreparedMapping::MetamStream {
                 mapper,

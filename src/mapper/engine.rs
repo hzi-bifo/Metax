@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt;
 use std::fs::{File, Permissions};
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, SyncSender};
@@ -11,25 +11,30 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
-use flate2::write::GzEncoder;
-use flate2::Compression;
 use rayon::prelude::*;
 use tempfile::{Builder, TempPath};
 
 use metam::format::format_mapping;
 use metam::index::{
-    read_index_with_cache_progress, IndexCacheBuildProgress, LoadedIndex, INDEX_VERSION,
+    index_cache_problem, read_index_with_cache_progress, IndexCacheBuildProgress, LoadedIndex,
+    INDEX_VERSION,
 };
 use metam::io::{Record, SequenceReader};
 use metam::mapper::{
-    apply_pair_awareness, has_proper_pair, limit_mappings_with_workspace, map_read_with_workspace,
-    mark_mates_beyond_reference_end, pair_compatibility, rescue_competing_mates_with_workspace,
-    rescue_mate_with_workspace, set_mate_status, CandidateBoundary, IdentityMode,
-    LongReadExtension, MapParams, MapProfile, Mapping, MappingWorkspace, PairStatus,
-    ReferenceCandidateGroups, ReferenceKind, RuntimeIndex, RuntimeIndexOptions,
+    apply_pair_awareness, best_seeded_groups, has_proper_pair, limit_mappings_with_workspace,
+    map_read_with_qualities, mark_mates_beyond_reference_end, pair_compatibility,
+    rescue_competing_mates_with_workspace, rescue_mate_with_workspace, set_mate_status,
+    CandidateBoundary, IdentityMode, LongReadExtension, MapParams, MapProfile, Mapping,
+    MappingWorkspace, PairStatus, PileupBuffer, ReferenceCandidateGroups, ReferenceKind,
+    RuntimeIndex, RuntimeIndexOptions,
 };
 
 use crate::db::{DatabaseMetadata, ReferenceType};
+use crate::mapper::gzip_members::GzipMemberWriter;
+use crate::mapper::pileup::{
+    choose_counted_genomes, without_mate_overlap, AlleleWriter, PileupCounts, MIN_BASE_QUALITY,
+    STOP_TRIM,
+};
 use crate::mapper::tsv::{
     format_sample_metadata_line, store_shared_metam_profile, write_mapping_run_metadata,
     MappingProfilerMetadata, MetamMapping, MetamMappingBatch, MetamMappingReceiver, MetamProfile,
@@ -48,7 +53,6 @@ const DEFAULT_LONG_READ_BATCH_BASE_LIMIT: usize = 1 << 30;
 // retaining whole mapper work batches (which may contain millions of hits).
 const STRUCTURED_MAPPING_CHANNEL_CAPACITY: usize = 4;
 const STRUCTURED_MAPPING_CHUNK_RECORDS: usize = 65_536;
-const MAPPING_WRITER_BUFFER_BYTES: usize = 1 << 20;
 const DEFAULT_STREAMED_MAPPING_PROGRESS_SECS: u64 = 10;
 const DEFAULT_CACHE_BUILD_PROGRESS_SECS: u64 = 10;
 const DEFAULT_MIN_INSERT: usize = 0;
@@ -170,6 +174,7 @@ struct PerReadMappingOutput {
     emitted_records: u64,
     profile: MapProfile,
     text: String,
+    pileup: PileupBuffer,
 }
 
 struct PerReadStructuredMappingOutput {
@@ -178,6 +183,7 @@ struct PerReadStructuredMappingOutput {
     emitted_records: u64,
     profile: MapProfile,
     mappings: Vec<MetamMapping>,
+    pileup: PileupBuffer,
 }
 
 struct ResolvedMappingRun {
@@ -186,6 +192,65 @@ struct ResolvedMappingRun {
     database: DatabaseMetadata,
     runtime_index: Arc<RuntimeIndex>,
     pool: rayon::ThreadPool,
+    /// The run's base counts (genome level, short reads).
+    pileup: Option<PileupCounts>,
+    /// The first batch of single-end reads, read with the sample ([`sample_reads`]).
+    first_batch: Option<Vec<Record>>,
+}
+
+/// The run's base counts (genome level, short reads), added on a thread of their own while the
+/// pool maps the next batch. The batches' pileups are added one batch after the other in the
+/// order of the batches, so the counts do not depend on how adding and mapping overlap.
+struct PileupAdder {
+    sender: SyncSender<Vec<PileupBuffer>>,
+    adder: JoinHandle<PileupCounts>,
+}
+
+impl PileupAdder {
+    fn start(counts: Option<PileupCounts>, index: &Arc<RuntimeIndex>) -> Result<Option<Self>> {
+        let Some(mut counts) = counts else {
+            return Ok(None);
+        };
+        let index = Arc::clone(index);
+        // One batch waits while one is added: a slower adder holds the mapping back rather
+        // than letting the batches pile up.
+        let (sender, receiver) = mpsc::sync_channel::<Vec<PileupBuffer>>(1);
+        let adder = thread::Builder::new()
+            .name("metax-pileup".to_string())
+            .spawn(move || {
+                for buffers in receiver {
+                    for buffer in &buffers {
+                        counts.add(&index, buffer);
+                    }
+                }
+                counts
+            })
+            .context("failed to start the thread that adds the base counts")?;
+        Ok(Some(Self { sender, adder }))
+    }
+
+    /// The counts once every batch handed over is added.
+    fn finish(adder: Option<Self>) -> Result<Option<PileupCounts>> {
+        adder
+            .map(|Self { sender, adder }| {
+                drop(sender);
+                adder
+                    .join()
+                    .map_err(|_| anyhow!("the thread that adds the base counts panicked"))
+            })
+            .transpose()
+    }
+}
+
+/// Hand a batch's pileups to the run's counts. (A stopped adding thread is reported by
+/// [`PileupAdder::finish`].)
+fn add_pileups<'a>(
+    pileup: Option<&PileupAdder>,
+    buffers: impl Iterator<Item = &'a mut PileupBuffer>,
+) {
+    if let Some(adder) = pileup {
+        let _ = adder.sender.send(buffers.map(std::mem::take).collect());
+    }
 }
 
 impl MappingProgress {
@@ -380,7 +445,7 @@ fn human_compact(n: u64) -> String {
 fn log_mapping_summary(profile: &MapProfile) {
     log::info!(
         target: "MAPPER",
-        "Mapping summary: total_reads={} mapped_read_records={} emitted_records={} elapsed={:.2}s reads_per_second={:.1} query_seeds/read={:.1} seed_hits/read={:.1} candidate_groups/read={:.1} candidates_before_filtering/read={:.1} candidates_after_filtering/read={:.1} identity_comparisons/read={:.1}",
+        "Mapping summary: total_reads={} mapped_read_records={} emitted_records={} elapsed={:.2}s reads_per_second={:.1} query_seeds/read={:.1} seed_hits/read={:.1} candidate_groups/read={:.1} candidates_before_filtering/read={:.1} candidates_after_filtering/read={:.1} identity_comparisons/read={:.1} identity_reused/read={:.1}",
         profile.total_reads,
         profile.mapped_reads,
         profile.emitted_records,
@@ -392,6 +457,7 @@ fn log_mapping_summary(profile: &MapProfile) {
         per_read(profile.candidates_before_filtering, profile.total_reads),
         per_read(profile.candidates_after_filtering, profile.total_reads),
         per_read(profile.identity_comparisons, profile.total_reads),
+        per_read(profile.identity_reused, profile.total_reads),
     );
 }
 
@@ -576,8 +642,7 @@ impl Mapper {
         progress_log: MappingProgressLog,
     ) -> Result<()> {
         let output_display = output_path.display().to_string();
-        let encoder = GzEncoder::new(file, Compression::fast());
-        let mut writer = BufWriter::with_capacity(MAPPING_WRITER_BUFFER_BYTES, encoder);
+        let mut writer = GzipMemberWriter::new(file);
         let profile = self.run_mapping_to_writer(
             &mut writer,
             threads,
@@ -595,16 +660,6 @@ impl Mapper {
             format!("failed to write mapping profile metadata to {output_display}")
         })?;
         writer
-            .flush()
-            .with_context(|| format!("failed to flush gzipped mapping output {output_display}"))?;
-        let encoder = writer.into_inner().map_err(|error| {
-            anyhow!(
-                "failed to finalize buffered mapping output {}: {}",
-                output_display,
-                error.error()
-            )
-        })?;
-        encoder
             .finish()
             .with_context(|| format!("failed to finish gzipped mapping output {output_display}"))?;
         log::info!(target: "MAPPER", "In-process mapping finished.");
@@ -680,6 +735,8 @@ impl Mapper {
             database,
             runtime_index,
             pool,
+            pileup,
+            first_batch,
         } = self.resolve_mapping_run(
             sequencer,
             is_paired,
@@ -701,6 +758,7 @@ impl Mapper {
         let t0 = Instant::now();
         let mut profile = MapProfile::default();
         let mut progress = MappingProgress::new(progress_options, progress_log);
+        let pileup = PileupAdder::start(pileup, &runtime_index)?;
         if let Some(reads2) = inputs.reads2 {
             map_paired(
                 &inputs.reads1,
@@ -711,20 +769,60 @@ impl Mapper {
                 writer,
                 &mut profile,
                 &mut progress,
+                pileup.as_ref(),
             )?;
         } else {
             map_single(
                 &inputs.reads1,
+                first_batch,
                 &runtime_index,
                 &pool,
                 &config,
                 writer,
                 &mut profile,
                 &mut progress,
+                pileup.as_ref(),
             )?;
         }
+        let pileup = PileupAdder::finish(pileup)?;
         finish_mapping_profile(t0, &mut profile, &mut progress);
+        self.write_pileup(pileup, &runtime_index, &pool)?;
         Ok(profile)
+    }
+
+    /// Write the run's base counts to `<outprefix>.pileup.tsv`, and every position's counts to
+    /// the allele table and the depth track ([`AlleleWriter`]), the genomes in parallel on `pool`.
+    fn write_pileup(
+        &self,
+        pileup: Option<PileupCounts>,
+        index: &RuntimeIndex,
+        pool: &rayon::ThreadPool,
+    ) -> Result<()> {
+        let Some(counts) = pileup else {
+            return Ok(());
+        };
+        let started = Instant::now();
+        let path = PathBuf::from(format!("{}.pileup.tsv", self.outprefix));
+        let genomes = counts.counted().len();
+        let mut alleles = AlleleWriter::create(&self.outprefix)?;
+        let read_twice = counts.write_table(index, &path, &mut alleles, pool)?;
+        log::info!(
+            target: "MAPPER",
+            "Consensus ANI: base counts of {} genomes ({} positions read at least twice) written to {} in {:.2}s.",
+            genomes,
+            read_twice,
+            path.display(),
+            started.elapsed().as_secs_f64()
+        );
+        let positions = alleles.finish()?;
+        log::info!(
+            target: "MAPPER",
+            "Allele table: counts of {} positions written to {}.alleles.tsv.gz and {}.depth.u16.gz.",
+            positions,
+            self.outprefix,
+            self.outprefix
+        );
+        Ok(())
     }
 
     fn run_mapping_to_structured_sender(
@@ -745,6 +843,8 @@ impl Mapper {
             database: _,
             runtime_index,
             pool,
+            pileup,
+            first_batch,
         } = self.resolve_mapping_run(
             sequencer,
             is_paired,
@@ -757,6 +857,7 @@ impl Mapper {
         let t0 = Instant::now();
         let mut profile = MapProfile::default();
         let mut progress = MappingProgress::new(progress_options, progress_log);
+        let pileup = PileupAdder::start(pileup, &runtime_index)?;
         if let Some(reads2) = inputs.reads2 {
             map_paired_structured(
                 &inputs.reads1,
@@ -767,19 +868,24 @@ impl Mapper {
                 sender,
                 &mut profile,
                 &mut progress,
+                pileup.as_ref(),
             )?;
         } else {
             map_single_structured(
                 &inputs.reads1,
+                first_batch,
                 &runtime_index,
                 &pool,
                 &config,
                 sender,
                 &mut profile,
                 &mut progress,
+                pileup.as_ref(),
             )?;
         }
+        let pileup = PileupAdder::finish(pileup)?;
         finish_mapping_profile(t0, &mut profile, &mut progress);
+        self.write_pileup(pileup, &runtime_index, &pool)?;
         Ok(profile)
     }
 
@@ -810,6 +916,7 @@ impl Mapper {
         if self.genome_level {
             config.genome_level = true;
             config.params.top_n = config.params.top_n.max(GENOME_LEVEL_TOP_N);
+            config.params.level_long_reads = true;
             log::info!(
                 target: "MAPPER",
                 "Genome level: the best mapping of every genome is kept, top-n {}.",
@@ -921,6 +1028,14 @@ impl Mapper {
             );
         }
         let index_load_start = Instant::now();
+        if let Some(cache) = cache_path.as_deref() {
+            if let Some(problem) = index_cache_problem(&index_path, cache) {
+                log::info!(
+                    target: "MAPPER",
+                    "Index cache {cache} is built now ({problem}); runs starting on this database meanwhile wait for it and share it."
+                );
+            }
+        }
         let mut cache_progress = None;
         let loaded_index_result = read_index_with_cache_progress(
             &index_path,
@@ -968,6 +1083,17 @@ impl Mapper {
         }
         let reference_candidate_groups =
             build_reference_candidate_groups(&loaded_index, &db, config.genome_level)?;
+        // At the genome level, the bases of short reads are counted on up to three genomes of
+        // each species.
+        let counting = config.genome_level && !config.params.long_read_chaining;
+        let species_of_reference: Vec<u32> = if counting {
+            reference_candidate_groups
+                .iter()
+                .map(|group| group.profile_taxon)
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut runtime_index = RuntimeIndex::from_loaded_with_options(
             loaded_index,
             RuntimeIndexOptions {
@@ -976,17 +1102,65 @@ impl Mapper {
         );
         runtime_index.set_reference_candidate_groups(reference_candidate_groups)?;
         runtime_index.set_reference_kinds(reference_kinds(&db))?;
-        let runtime_index = Arc::new(runtime_index);
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(threads.max(1))
             .build()
             .context("failed to create mapping thread pool")?;
+        let tie_order = config.genome_level;
+        let started = Instant::now();
+        let (sample, first_batch) = if tie_order || counting {
+            sample_reads(&inputs.reads1, &config, inputs.reads2.is_none())?
+        } else {
+            (Vec::new(), None)
+        };
+        if tie_order {
+            let order = sample_genome_tie_order(&sample, &runtime_index, &config, &pool)?;
+            log::info!(
+                target: "MAPPER",
+                "Genome level: equally good genomes are kept in the order of the {} sampled reads that seed them best ({} of {} genomes seeded, most on {} reads), not in index order; {:.2}s.",
+                order.sampled,
+                order.seeded,
+                order.ranks.len(),
+                order.most,
+                started.elapsed().as_secs_f64()
+            );
+            runtime_index.set_terminal_group_tie_ranks(&order.ranks)?;
+        }
+        let pileup = if counting {
+            let started = Instant::now();
+            let counted = choose_counted_genomes(
+                &sample,
+                &runtime_index,
+                config.params,
+                &db,
+                &species_of_reference,
+                &pool,
+            );
+            log::info!(
+                target: "MAPPER",
+                "Consensus ANI: bases of short reads counted on {} genomes ({} bases), the genomes of each species that seed most of the {} sampled reads best; {:.2}s.",
+                counted.len(),
+                counted.bases(&runtime_index),
+                sample.len(),
+                started.elapsed().as_secs_f64()
+            );
+            runtime_index.set_pileup_references(counted.references.clone())?;
+            runtime_index.set_pileup_stop_trim(STOP_TRIM);
+            runtime_index.set_pileup_min_base_quality(MIN_BASE_QUALITY);
+            Some(PileupCounts::new(counted))
+        } else {
+            None
+        };
+        drop(sample);
+        let runtime_index = Arc::new(runtime_index);
         Ok(ResolvedMappingRun {
             inputs,
             config,
             database: db,
             runtime_index,
             pool,
+            pileup,
+            first_batch,
         })
     }
 
@@ -1023,6 +1197,170 @@ impl Mapper {
             })
         }
     }
+}
+
+/// Most reads sampled for the genome tie order: short reads, and long reads,
+/// whose candidates cost more to chain.
+const TIE_ORDER_SHORT_READS: usize = 50_000;
+const TIE_ORDER_LONG_READS: usize = 10_000;
+/// Most reads scanned for that sample; they are drawn evenly from these.
+const TIE_ORDER_SCANNED_READS: usize = 5_000_000;
+
+/// The genome tie order of a sample: each genome's rank, and what it rests on.
+struct GenomeTieOrder {
+    ranks: Vec<u32>,
+    sampled: usize,
+    seeded: usize,
+    most: u64,
+}
+
+/// A sample of reads to look ahead at the sample with: a reservoir over the first reads of the
+/// first input file, drawn with a fixed sequence, so that a run repeats exactly. With
+/// `first_batch` (single-end input), also the input's first batch as [`read_single_batch`]
+/// reads it, for the mapping to start from: read here once, not again while every mapping
+/// thread waits. Whether the reservoir takes a read depends on its place alone, so the reads
+/// it passes over after that batch are skipped unparsed.
+fn sample_reads(
+    reads: &str,
+    config: &MappingConfig,
+    first_batch: bool,
+) -> Result<(Vec<Record>, Option<Vec<Record>>)> {
+    let wanted = if config.params.long_read_chaining {
+        TIE_ORDER_LONG_READS
+    } else {
+        TIE_ORDER_SHORT_READS
+    };
+    let scanned = TIE_ORDER_SCANNED_READS;
+    let mut reader = SequenceReader::from_path(reads)?;
+    let first = if first_batch {
+        Some(read_single_batch(&mut reader, config)?)
+    } else {
+        None
+    };
+    let mut leading = first.iter().flatten();
+    let mut sample: Vec<Record> = Vec::with_capacity(wanted.min(1 << 16));
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut seen = 0usize;
+    while seen < scanned {
+        // Where the next read goes, if there is one: the next free place, or a random one.
+        let place = seen + 1;
+        let slot = if sample.len() < wanted {
+            sample.len()
+        } else {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            (z % place as u64) as usize
+        };
+        let record = match leading.next() {
+            Some(record) => Some((slot < wanted).then(|| record.clone())),
+            None if slot < wanted => reader.next_record()?.map(Some),
+            None => reader.skip_record()?.then_some(None),
+        };
+        let Some(record) = record else {
+            break;
+        };
+        seen = place;
+        if let Some(record) = record {
+            if slot == sample.len() {
+                sample.push(record);
+            } else {
+                sample[slot] = record;
+            }
+        }
+    }
+    Ok((sample, first))
+}
+
+/// Rank the genomes by what each adds to explaining a sample of reads.
+///
+/// The mapper keeps a bounded number of mappings per read. When more genomes
+/// match a read equally well than it keeps, something must choose among them,
+/// and the order of the index chooses the same genomes on every such read:
+/// a genome late in the index is then missing from the candidates of most of
+/// its own reads, and the profiler, which takes a missing genome for one that
+/// does not match, gives its reads to a relative that comes earlier. The
+/// genome a read comes from holds a best-seeded candidate on nearly every
+/// read. So the genome that seeds most sampled reads best comes first, the
+/// reads it explains are set aside, and next comes the genome that seeds most
+/// of the remaining reads best (then most reads overall, then index order),
+/// until every sampled read is explained; the other genomes follow by the
+/// number of sampled reads they seed best. A second strain of a species then
+/// follows the first directly, and their relatives come after both. The sample
+/// is that of [`sample_reads`].
+fn sample_genome_tie_order(
+    sample: &[Record],
+    index: &RuntimeIndex,
+    config: &MappingConfig,
+    pool: &rayon::ThreadPool,
+) -> Result<GenomeTieOrder> {
+    let genomes = index.terminal_group_count();
+    let params = config.params;
+    // Per sampled read, the genomes that hold one of its best-seeded candidates.
+    let best_of: Vec<Vec<u32>> = pool.install(|| {
+        sample
+            .par_iter()
+            .map_init(Vec::new, |best, record| {
+                best_seeded_groups(&record.seq, index, params, best);
+                best.clone()
+            })
+            .collect()
+    });
+    let mut counts = vec![0u64; genomes];
+    let mut reads_of: Vec<Vec<u32>> = vec![Vec::new(); genomes];
+    for (read, best) in best_of.iter().enumerate() {
+        for &genome in best {
+            counts[genome as usize] += 1;
+            reads_of[genome as usize].push(read as u32);
+        }
+    }
+    let mut order: Vec<u32> = Vec::with_capacity(genomes);
+    let mut placed = vec![false; genomes];
+    let mut left = counts.clone();
+    let mut explained = vec![false; best_of.len()];
+    // (reads left, reads overall, genome with the lower index first)
+    let mut heap = std::collections::BinaryHeap::new();
+    for (genome, &count) in counts.iter().enumerate() {
+        if count > 0 {
+            heap.push((count, count, std::cmp::Reverse(genome as u32)));
+        }
+    }
+    while let Some((gain, count, std::cmp::Reverse(genome))) = heap.pop() {
+        let now = left[genome as usize];
+        if now == 0 {
+            continue;
+        }
+        if now < gain {
+            heap.push((now, count, std::cmp::Reverse(genome)));
+            continue;
+        }
+        order.push(genome);
+        placed[genome as usize] = true;
+        for &read in &reads_of[genome as usize] {
+            if !std::mem::replace(&mut explained[read as usize], true) {
+                for &other in &best_of[read as usize] {
+                    left[other as usize] -= 1;
+                }
+            }
+        }
+    }
+    let mut rest = (0..genomes as u32)
+        .filter(|&genome| !placed[genome as usize])
+        .collect::<Vec<_>>();
+    rest.sort_by(|&a, &b| counts[b as usize].cmp(&counts[a as usize]).then(a.cmp(&b)));
+    order.extend(rest);
+    let mut ranks = vec![0u32; genomes];
+    for (rank, &genome) in order.iter().enumerate() {
+        ranks[genome as usize] = rank as u32;
+    }
+    Ok(GenomeTieOrder {
+        ranks,
+        sampled: sample.len(),
+        seeded: counts.iter().filter(|&&count| count > 0).count(),
+        most: counts.iter().copied().max().unwrap_or(0),
+    })
 }
 
 /// Build the mapper's compact reference-to-taxonomic-endpoint table once.
@@ -1658,12 +1996,26 @@ fn read_single_batch(reader: &mut SequenceReader, config: &MappingConfig) -> Res
     Ok(batch)
 }
 
+/// Read the single-end batches and send them on; with `first_batch` (read with the sample), send
+/// it first and pass over its reads here, while the mapping threads work on it.
 fn produce_single_batches(
     reads: &str,
+    first_batch: Option<Vec<Record>>,
     config: &MappingConfig,
     sender: SyncSender<Vec<Record>>,
 ) -> Result<()> {
     let mut reader = SequenceReader::from_path(reads)?;
+    if let Some(batch) = first_batch {
+        let records = batch.len();
+        if records == 0 || sender.send(batch).is_err() {
+            return Ok(());
+        }
+        for _ in 0..records {
+            if !reader.skip_record()? {
+                return Ok(());
+            }
+        }
+    }
     loop {
         let batch = read_single_batch(&mut reader, config)?;
         if batch.is_empty() {
@@ -1789,45 +2141,79 @@ where
     })
 }
 
+/// Map the reads of a single-end batch on `pool`, longest first, and return the results in the
+/// batch's order. Each thread takes the next read when it finishes one, so that a batch ends on
+/// its shortest reads and its threads finish together; in input order, a batch of long reads
+/// (their lengths differ a hundredfold) ends with most threads waiting for its last long ones.
+/// A read's result depends on the read alone, not on the order or the thread.
+fn map_reads_longest_first<R: Send>(
+    pool: &rayon::ThreadPool,
+    batch: &[Record],
+    map: impl Fn(&mut MappingWorkspace, &Record) -> R + Sync,
+) -> Vec<R> {
+    let mut order: Vec<usize> = (0..batch.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(batch[i].seq.len()));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let done: Vec<Vec<(usize, R)>> = pool.broadcast(|_| {
+        let mut workspace = MappingWorkspace::default();
+        let mut done = Vec::new();
+        loop {
+            let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(&i) = order.get(at) else {
+                return done;
+            };
+            done.push((i, map(&mut workspace, &batch[i])));
+        }
+    });
+    let mut results: Vec<Option<R>> = (0..batch.len()).map(|_| None).collect();
+    for (i, result) in done.into_iter().flatten() {
+        results[i] = Some(result);
+    }
+    results
+        .into_iter()
+        .map(|result| result.expect("every read of the batch is mapped"))
+        .collect()
+}
+
 fn map_single(
     reads: &str,
+    first_batch: Option<Vec<Record>>,
     index: &Arc<RuntimeIndex>,
     pool: &rayon::ThreadPool,
     config: &MappingConfig,
     writer: &mut (dyn Write + Send),
     profile: &mut MapProfile,
     progress: &mut MappingProgress,
+    pileup: Option<&PileupAdder>,
 ) -> Result<()> {
     run_text_mapping_pipeline(
         writer,
-        |sender| produce_single_batches(reads, config, sender),
+        move |sender| produce_single_batches(reads, first_batch, config, sender),
         |batch: Vec<Record>| {
-            let results = pool.install(|| {
-                batch
-                    .par_iter()
-                    .map_init(MappingWorkspace::default, |workspace, record| {
-                        let mut local = MapProfile::default();
-                        let mappings = map_read_with_workspace(
-                            &record.id,
-                            &record.seq,
-                            index,
-                            config.params,
-                            &mut local,
-                            workspace,
-                        );
-                        let mapped_read_records = u64::from(!mappings.is_empty());
-                        let (text, emitted_records) = format_mapping_lines(mappings);
-                        PerReadMappingOutput {
-                            read_records: 1,
-                            mapped_read_records,
-                            emitted_records,
-                            profile: local,
-                            text,
-                        }
-                    })
-                    .collect::<Vec<PerReadMappingOutput>>()
+            let mut results = map_reads_longest_first(pool, &batch, |workspace, record| {
+                let mut local = MapProfile::default();
+                let mappings = map_read_with_qualities(
+                    &record.id,
+                    &record.seq,
+                    &record.qual,
+                    index,
+                    config.params,
+                    &mut local,
+                    workspace,
+                );
+                let mapped_read_records = u64::from(!mappings.is_empty());
+                let (text, emitted_records) = format_mapping_lines(mappings);
+                PerReadMappingOutput {
+                    read_records: 1,
+                    mapped_read_records,
+                    emitted_records,
+                    profile: local,
+                    text,
+                    pileup: workspace.take_pileup(),
+                }
             });
             drop(batch);
+            add_pileups(pileup, results.iter_mut().map(|result| &mut result.pileup));
             results
         },
         profile,
@@ -1838,43 +2224,43 @@ fn map_single(
 
 fn map_single_structured(
     reads: &str,
+    first_batch: Option<Vec<Record>>,
     index: &Arc<RuntimeIndex>,
     pool: &rayon::ThreadPool,
     config: &MappingConfig,
     sender: &SyncSender<MetamMappingBatch>,
     profile: &mut MapProfile,
     progress: &mut MappingProgress,
+    pileup: Option<&PileupAdder>,
 ) -> Result<()> {
     consume_prefetched_batches(
-        |batch_sender| produce_single_batches(reads, config, batch_sender),
+        move |batch_sender| produce_single_batches(reads, first_batch, config, batch_sender),
         |batch: Vec<Record>| {
-            let results = pool.install(|| {
-                batch
-                    .par_iter()
-                    .map_init(MappingWorkspace::default, |workspace, record| {
-                        let mut local = MapProfile::default();
-                        let mappings = map_read_with_workspace(
-                            &record.id,
-                            &record.seq,
-                            index,
-                            config.params,
-                            &mut local,
-                            workspace,
-                        );
-                        let mapped_read_records = u64::from(!mappings.is_empty());
-                        let emitted_records = mappings.len() as u64;
-                        let mappings = mappings.into_iter().map(MetamMapping::from).collect();
-                        PerReadStructuredMappingOutput {
-                            read_records: 1,
-                            mapped_read_records,
-                            emitted_records,
-                            profile: local,
-                            mappings,
-                        }
-                    })
-                    .collect::<Vec<PerReadStructuredMappingOutput>>()
+            let mut results = map_reads_longest_first(pool, &batch, |workspace, record| {
+                let mut local = MapProfile::default();
+                let mappings = map_read_with_qualities(
+                    &record.id,
+                    &record.seq,
+                    &record.qual,
+                    index,
+                    config.params,
+                    &mut local,
+                    workspace,
+                );
+                let mapped_read_records = u64::from(!mappings.is_empty());
+                let emitted_records = mappings.len() as u64;
+                let mappings = mappings.into_iter().map(MetamMapping::from).collect();
+                PerReadStructuredMappingOutput {
+                    read_records: 1,
+                    mapped_read_records,
+                    emitted_records,
+                    profile: local,
+                    mappings,
+                    pileup: workspace.take_pileup(),
+                }
             });
             drop(batch);
+            add_pileups(pileup, results.iter_mut().map(|result| &mut result.pileup));
             let mut batch_mappings = Vec::with_capacity(STRUCTURED_MAPPING_CHUNK_RECORDS);
             for result in results {
                 profile.total_reads += result.read_records;
@@ -1899,12 +2285,28 @@ fn map_record_pair(
     index: &RuntimeIndex,
     config: &MappingConfig,
     workspace: &mut MappingWorkspace,
-) -> (Vec<Mapping>, MapProfile) {
+) -> (Vec<Mapping>, MapProfile, PileupBuffer) {
     let mut local = MapProfile::default();
-    let mut m1 =
-        map_read_with_workspace(&r1.id, &r1.seq, index, config.params, &mut local, workspace);
-    let mut m2 =
-        map_read_with_workspace(&r2.id, &r2.seq, index, config.params, &mut local, workspace);
+    let mut m1 = map_read_with_qualities(
+        &r1.id,
+        &r1.seq,
+        &r1.qual,
+        index,
+        config.params,
+        &mut local,
+        workspace,
+    );
+    let second_from = workspace.pileup_stretches();
+    let mut m2 = map_read_with_qualities(
+        &r2.id,
+        &r2.seq,
+        &r2.qual,
+        index,
+        config.params,
+        &mut local,
+        workspace,
+    );
+    let pileup = without_mate_overlap(workspace.take_pileup(), second_from);
     // Mates recovered for taxa that compete with a seeded proper pair.
     let mut competing1 = Vec::new();
     let mut competing2 = Vec::new();
@@ -1974,7 +2376,7 @@ fn map_record_pair(
         config.min_insert,
         config.max_insert,
     );
-    (mappings, local)
+    (mappings, local, pileup)
 }
 
 /// The mate searches of one read pair and the context they share.
@@ -2040,16 +2442,18 @@ fn map_paired(
     writer: &mut (dyn Write + Send),
     profile: &mut MapProfile,
     progress: &mut MappingProgress,
+    pileup: Option<&PileupAdder>,
 ) -> Result<()> {
     run_text_mapping_pipeline(
         writer,
         |sender| produce_paired_batches(reads1, reads2, config.batch_size, sender),
         |batch: Vec<(Record, Record)>| {
-            let results = pool.install(|| {
+            let mut results = pool.install(|| {
                 batch
                     .par_iter()
                     .map_init(MappingWorkspace::default, |workspace, (r1, r2)| {
-                        let (mappings, local) = map_record_pair(r1, r2, index, config, workspace);
+                        let (mappings, local, pair_pileup) =
+                            map_record_pair(r1, r2, index, config, workspace);
                         let mapped_read_records = mapped_mate_count(&mappings);
                         let (text, emitted_records) = format_mapping_lines(mappings);
                         PerReadMappingOutput {
@@ -2058,11 +2462,13 @@ fn map_paired(
                             emitted_records,
                             profile: local,
                             text,
+                            pileup: pair_pileup,
                         }
                     })
                     .collect::<Vec<_>>()
             });
             drop(batch);
+            add_pileups(pileup, results.iter_mut().map(|result| &mut result.pileup));
             results
         },
         profile,
@@ -2080,15 +2486,17 @@ fn map_paired_structured(
     sender: &SyncSender<MetamMappingBatch>,
     profile: &mut MapProfile,
     progress: &mut MappingProgress,
+    pileup: Option<&PileupAdder>,
 ) -> Result<()> {
     consume_prefetched_batches(
         |batch_sender| produce_paired_batches(reads1, reads2, config.batch_size, batch_sender),
         |batch: Vec<(Record, Record)>| {
-            let results = pool.install(|| {
+            let mut results = pool.install(|| {
                 batch
                     .par_iter()
                     .map_init(MappingWorkspace::default, |workspace, (r1, r2)| {
-                        let (mappings, local) = map_record_pair(r1, r2, index, config, workspace);
+                        let (mappings, local, pair_pileup) =
+                            map_record_pair(r1, r2, index, config, workspace);
                         let mapped_read_records = mapped_mate_count(&mappings);
                         let emitted_records = mappings.len() as u64;
                         let mappings = mappings.into_iter().map(MetamMapping::from).collect();
@@ -2098,11 +2506,13 @@ fn map_paired_structured(
                             emitted_records,
                             profile: local,
                             mappings,
+                            pileup: pair_pileup,
                         }
                     })
                     .collect::<Vec<_>>()
             });
             drop(batch);
+            add_pileups(pileup, results.iter_mut().map(|result| &mut result.pileup));
             let mut batch_mappings = Vec::with_capacity(STRUCTURED_MAPPING_CHUNK_RECORDS);
             for result in results {
                 profile.total_reads += result.read_records;
@@ -2433,6 +2843,7 @@ fn map_params_from_preset(
             query_seed_stride: 1,
             long_read_rescue: false,
             long_read_rescue_limit: None,
+            level_long_reads: false,
         },
         MappingPreset::Ont => MapParams {
             top_n: 10,
@@ -2463,6 +2874,7 @@ fn map_params_from_preset(
             query_seed_stride: 1,
             long_read_rescue,
             long_read_rescue_limit,
+            level_long_reads: false,
         },
     };
     if let Some(value) = top_n {
@@ -2684,6 +3096,7 @@ mod tests {
                         emitted_records: 1,
                         profile: MapProfile::default(),
                         text: format!("{value}\n"),
+                        pileup: PileupBuffer::default(),
                     })
                     .collect()
             },
@@ -2727,6 +3140,7 @@ mod tests {
                         emitted_records: 1,
                         profile: MapProfile::default(),
                         text: format!("{value}\n"),
+                        pileup: PileupBuffer::default(),
                     })
                     .collect()
             },
@@ -3273,8 +3687,9 @@ mod tests {
         let record = |seq: &[u8]| Record {
             id: "pair".to_string(),
             seq: seq.to_vec(),
+            qual: Vec::new(),
         };
-        let (mappings, _) = map_record_pair(
+        let (mappings, _, _) = map_record_pair(
             &record(r1),
             &record(r2),
             index,
@@ -3354,16 +3769,19 @@ mod tests {
         let r1 = Record {
             id: "read-42".to_string(),
             seq: b"ACGT".to_vec(),
+            qual: Vec::new(),
         };
         let matching_r2 = Record {
             id: "read-42".to_string(),
             seq: b"TGCA".to_vec(),
+            qual: Vec::new(),
         };
         validate_pair_ids(&r1, &matching_r2, 7).unwrap();
 
         let mismatching_r2 = Record {
             id: "read-43".to_string(),
             seq: b"TGCA".to_vec(),
+            qual: Vec::new(),
         };
         let error = validate_pair_ids(&r1, &mismatching_r2, 7).unwrap_err();
         let message = error.to_string();
@@ -3412,8 +3830,16 @@ mod tests {
 
     #[test]
     fn concordant_first_keeps_discordant_when_no_concordant_exists() {
-        let mate1 = vec![test_mapping("read/1", "ref-a", MateRefStatus::Other(Arc::from("ref-c")))];
-        let mate2 = vec![test_mapping("read/2", "ref-c", MateRefStatus::Other(Arc::from("ref-a")))];
+        let mate1 = vec![test_mapping(
+            "read/1",
+            "ref-a",
+            MateRefStatus::Other(Arc::from("ref-c")),
+        )];
+        let mate2 = vec![test_mapping(
+            "read/2",
+            "ref-c",
+            MateRefStatus::Other(Arc::from("ref-a")),
+        )];
 
         let mappings = prepare_paired_mappings(
             mate1,
@@ -3467,8 +3893,16 @@ mod tests {
 
     #[test]
     fn concordant_only_drops_discordant_pairs() {
-        let mate1 = vec![test_mapping("read/1", "ref-a", MateRefStatus::Other(Arc::from("ref-c")))];
-        let mate2 = vec![test_mapping("read/2", "ref-c", MateRefStatus::Other(Arc::from("ref-a")))];
+        let mate1 = vec![test_mapping(
+            "read/1",
+            "ref-a",
+            MateRefStatus::Other(Arc::from("ref-c")),
+        )];
+        let mate2 = vec![test_mapping(
+            "read/2",
+            "ref-c",
+            MateRefStatus::Other(Arc::from("ref-a")),
+        )];
 
         let mappings =
             prepare_paired_mappings(mate1, mate2, PairedEmissionPolicy::ConcordantOnly, 0, 1_000);
@@ -3497,8 +3931,16 @@ mod tests {
 
     #[test]
     fn all_emission_keeps_discordant_rows_for_diagnostics() {
-        let mate1 = vec![test_mapping("read/1", "ref-a", MateRefStatus::Other(Arc::from("ref-c")))];
-        let mate2 = vec![test_mapping("read/2", "ref-c", MateRefStatus::Other(Arc::from("ref-a")))];
+        let mate1 = vec![test_mapping(
+            "read/1",
+            "ref-a",
+            MateRefStatus::Other(Arc::from("ref-c")),
+        )];
+        let mate2 = vec![test_mapping(
+            "read/2",
+            "ref-c",
+            MateRefStatus::Other(Arc::from("ref-a")),
+        )];
 
         let mappings = prepare_paired_mappings(mate1, mate2, PairedEmissionPolicy::All, 0, 1_000);
 
@@ -3681,6 +4123,7 @@ mod tests {
             pair_id: 0,
             candidate_groups: ReferenceCandidateGroups::new(1, 1),
             candidate_boundary: CandidateBoundary::COMPLETE,
+            tie_rank: 0,
         }
     }
 
@@ -3743,5 +4186,84 @@ mod tests {
         use ReferenceKind::{Genome, MarkerGene, Segment};
         assert_eq!(reference_kinds(&mixed(false)), [Genome, MarkerGene]);
         assert_eq!(reference_kinds(&mixed(true)), [Segment, MarkerGene]);
+    }
+
+    /// The sample read with the first batch, the unsampled reads skipped, is the sample of the
+    /// plain reservoir over every parsed read; the first batch and the batches after it are
+    /// those a fresh reader gives.
+    #[test]
+    fn sample_with_first_batch_matches_plain_reservoir() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("reads.fq");
+        let mut text = String::new();
+        let mut state = 0x1234_5678_9ABC_DEF1u64;
+        for read in 0..23_456u32 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let len = 1 + (state % 300) as usize;
+            let seq: String = (0..len)
+                .map(|i| b"ACGTN"[(state as usize >> (i % 50)) % 5] as char)
+                .collect();
+            text.push_str(&format!("@r{read} extra\n{seq}\n+\n{}\n", "I".repeat(len)));
+        }
+        std::fs::write(&path, text).unwrap();
+        let path = path.to_str().unwrap();
+        let args = vec!["--batch-size".to_string(), "7000".to_string()];
+        let config = MappingConfig::resolve(
+            Sequencer::Nanopore,
+            false,
+            false,
+            false,
+            ProfileMode::Default,
+            &args,
+        )
+        .unwrap();
+        // The plain reservoir: every read parsed.
+        let wanted = TIE_ORDER_LONG_READS;
+        let mut reader = SequenceReader::from_path(path).unwrap();
+        let mut plain: Vec<Record> = Vec::new();
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut seen = 0usize;
+        while let Some(record) = reader.next_record().unwrap() {
+            seen += 1;
+            if plain.len() < wanted {
+                plain.push(record);
+                continue;
+            }
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            let slot = (z % seen as u64) as usize;
+            if slot < wanted {
+                plain[slot] = record;
+            }
+        }
+        let mut fresh = SequenceReader::from_path(path).unwrap();
+        let mut batches = Vec::new();
+        loop {
+            let batch = read_single_batch(&mut fresh, &config).unwrap();
+            if batch.is_empty() {
+                break;
+            }
+            batches.push(batch);
+        }
+        assert!(batches.len() > 2);
+        let (sample, first) = sample_reads(path, &config, false).unwrap();
+        assert!(first.is_none());
+        assert_eq!(sample, plain);
+        let (sample, first) = sample_reads(path, &config, true).unwrap();
+        assert_eq!(sample, plain);
+        assert_eq!(first.as_ref(), Some(&batches[0]));
+        let (sender, receiver) = mpsc::sync_channel(0);
+        let producer = thread::spawn(move || {
+            let path = directory.path().join("reads.fq");
+            produce_single_batches(path.to_str().unwrap(), first, &config, sender)
+        });
+        let produced: Vec<Vec<Record>> = receiver.iter().collect();
+        producer.join().unwrap().unwrap();
+        assert_eq!(produced, batches);
     }
 }
