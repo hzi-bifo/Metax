@@ -1,4 +1,5 @@
 pub mod engine;
+pub mod gzip_members;
 pub mod staging;
 pub mod tsv;
 
