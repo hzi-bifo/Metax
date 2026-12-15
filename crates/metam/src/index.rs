@@ -1893,13 +1893,8 @@ where
         return Ok(LoadedIndex::Mapped(index));
     }
 
-    // A cache that cannot be opened by this version is a disposable derived
-    // artifact. Remove it before rebuilding so a large obsolete cache and its
-    // replacement do not have to coexist on disk. Existing mmaps remain valid
-    // on Unix after unlinking the directory entry.
-    let _ = fs::remove_file(cache_path);
-
-    // Build the disposable mmap cache directly from the compressed index.
+    // Build the disposable mmap cache directly from the compressed index (or, when another run
+    // has just built it, find it there: see [`CacheWrite`]).
     // The streaming transcode holds only the compact key metadata in memory
     // and writes occurrences straight to their final cache range, rather than
     // materializing every reference, seed key, occurrence and fingerprint at
@@ -1910,6 +1905,52 @@ where
         }
     }
     read_index(path).map(LoadedIndex::Owned)
+}
+
+/// Why the memory-mapped cache of the index at `path` cannot be used as it is (`None`: it can):
+/// the cache is built again then.
+pub fn index_cache_problem(path: &str, cache_path: &str) -> Option<String> {
+    if !Path::new(cache_path).exists() {
+        return Some("there is none yet".to_string());
+    }
+    let source = match index_source_fingerprint(path) {
+        Ok(source) => source,
+        Err(error) => return Some(format!("{error:#}")),
+    };
+    MappedIndex::open(cache_path, source)
+        .err()
+        .map(|error| format!("{error:#}"))
+}
+
+/// The exclusive lock of a [`CacheWrite`] on `<cache>.lock`, released when dropped. `None`
+/// where the lock file cannot be made (a read-only folder).
+struct CacheBuildLock(#[allow(dead_code)] fs::File);
+
+impl CacheBuildLock {
+    fn take(cache_path: &Path) -> Option<Self> {
+        let mut lock_path = cache_path.as_os_str().to_owned();
+        lock_path.push(".lock");
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(lock_path)
+            .ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            loop {
+                // SAFETY: flock on a descriptor this function owns.
+                if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+                    break;
+                }
+                if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                    return None;
+                }
+            }
+        }
+        Some(Self(file))
+    }
 }
 
 /// The decompressed index stream, buffered: the payload is read largely as
@@ -1948,20 +1989,10 @@ where
     F: FnMut(IndexCacheBuildProgress),
 {
     let cache_path = Path::new(cache_path);
-    if let Some(parent) = cache_path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        fs::create_dir_all(parent).with_context(|| {
-            format!(
-                "failed to create index cache directory {}",
-                parent.display()
-            )
-        })?;
-    }
-
-    let tmp_path = cache_tmp_path(cache_path);
-    let _tmp_cleanup = CacheTempFileCleanup(tmp_path.clone());
+    let Some(write) = CacheWrite::begin(cache_path, source)? else {
+        return Ok(());
+    };
+    let tmp_path = write.tmp_path.clone();
     {
         let source_file =
             File::open(index_path).with_context(|| format!("failed to open index {index_path}"))?;
@@ -1994,14 +2025,7 @@ where
         compressed_bytes_read: source.size,
         compressed_bytes_total: source.size,
     });
-    fs::rename(&tmp_path, cache_path).with_context(|| {
-        format!(
-            "failed to move index cache {} to {}",
-            tmp_path.display(),
-            cache_path.display()
-        )
-    })?;
-    Ok(())
+    write.commit()
 }
 
 struct IndexCacheProgressReader<R, F> {
@@ -2631,36 +2655,77 @@ fn write_u64_at<W: Write + Seek>(writer: &mut W, offset: u64, value: u64) -> Res
 
 #[cfg(test)]
 fn write_index_cache(path: &str, source: IndexSourceFingerprint, index: &Index) -> Result<()> {
-    let path = Path::new(path);
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
+    let Some(write) = CacheWrite::begin(Path::new(path), source)? else {
+        return Ok(());
+    };
     {
-        fs::create_dir_all(parent).with_context(|| {
-            format!(
-                "failed to create index cache directory {}",
-                parent.display()
-            )
+        let file = File::create(&write.tmp_path).with_context(|| {
+            format!("failed to create index cache {}", write.tmp_path.display())
         })?;
-    }
-    let tmp_path = cache_tmp_path(path);
-    let _tmp_cleanup = CacheTempFileCleanup(tmp_path.clone());
-    {
-        let file = File::create(&tmp_path)
-            .with_context(|| format!("failed to create index cache {}", tmp_path.display()))?;
         let mut writer = BufWriter::new(file);
         write_mapped_index_cache(&mut writer, source, index)
-            .with_context(|| format!("failed to write index cache {}", tmp_path.display()))?;
+            .with_context(|| format!("failed to write index cache {}", write.tmp_path.display()))?;
         writer.flush()?;
     }
-    fs::rename(&tmp_path, path).with_context(|| {
-        format!(
-            "failed to move index cache {} to {}",
-            tmp_path.display(),
-            path.display()
-        )
-    })?;
-    Ok(())
+    write.commit()
+}
+
+/// One writer of an index cache at a time, and none over a cache that is already good.
+///
+/// Every cache writer starts here: it takes an exclusive lock on `<cache>.lock` (held until the
+/// write is committed or dropped), then checks the cache again. When another run has made a
+/// cache for this index meanwhile, there is nothing to write ([`CacheWrite::begin`] gives
+/// `None`): runs that start together on one database build it once, none replaces a cache
+/// another has just made, and no two full copies of a large cache are written at the same time.
+/// Otherwise the stale cache is removed first (a large obsolete cache and its replacement need
+/// not coexist on disk; existing mmaps stay valid on Unix) and the new one is written to
+/// `<cache>.tmp.<pid>` and renamed into place. Where the lock file cannot be made (a read-only
+/// folder) the write goes ahead unlocked.
+struct CacheWrite {
+    cache_path: PathBuf,
+    tmp_path: PathBuf,
+    _tmp_cleanup: CacheTempFileCleanup,
+    _lock: Option<CacheBuildLock>,
+}
+
+impl CacheWrite {
+    fn begin(cache_path: &Path, source: IndexSourceFingerprint) -> Result<Option<Self>> {
+        if let Some(parent) = cache_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "failed to create index cache directory {}",
+                    parent.display()
+                )
+            })?;
+        }
+        let lock = CacheBuildLock::take(cache_path);
+        let cache = cache_path.to_string_lossy();
+        if MappedIndex::open(&cache, source).is_ok() {
+            return Ok(None);
+        }
+        let _ = fs::remove_file(cache_path);
+        let tmp_path = cache_tmp_path(cache_path);
+        Ok(Some(Self {
+            cache_path: cache_path.to_path_buf(),
+            _tmp_cleanup: CacheTempFileCleanup(tmp_path.clone()),
+            tmp_path,
+            _lock: lock,
+        }))
+    }
+
+    /// Move the written cache into place, still under the lock.
+    fn commit(self) -> Result<()> {
+        fs::rename(&self.tmp_path, &self.cache_path).with_context(|| {
+            format!(
+                "failed to move index cache {} to {}",
+                self.tmp_path.display(),
+                self.cache_path.display()
+            )
+        })
+    }
 }
 
 fn cache_tmp_path(path: &Path) -> PathBuf {
@@ -2934,7 +2999,18 @@ impl MappedIndex {
             modified_nanos: cursor.read_u32()?,
         };
         if found_source != source {
-            bail!("stale index cache");
+            if found_source.size == source.size {
+                bail!(
+                    "stale index cache: the index's modification time differs from the one the \
+                     cache was made for; a copy that does not keep file times (cp -r) does this, \
+                     cp -rp keeps them"
+                );
+            }
+            bail!(
+                "stale index cache: made for an index of {} bytes, the index has {}",
+                found_source.size,
+                source.size
+            );
         }
 
         let header_magic = cursor.read_array::<8>()?;
@@ -5501,6 +5577,101 @@ mod tests {
         seed_table.rebuild_lookup_index();
         let index = with_test_references(test_index(seed_table, SeedMode::Minimizer), 1);
         assert_streaming_cache_matches_owned_writer(&index);
+    }
+
+    /// A small index and its source fingerprint for the cache-writer tests.
+    fn cache_writer_case() -> (Index, IndexSourceFingerprint) {
+        let (key, seeds) = collision_group();
+        let mut seed_table = SeedTable::new_with_exact_randstrobe_match(32, true);
+        seed_table.push_group(key, &seeds).unwrap();
+        seed_table.rebuild_lookup_index();
+        let index = with_test_references(test_index(seed_table, SeedMode::Randstrobe), 4);
+        let source = IndexSourceFingerprint {
+            size: 123,
+            modified_secs: 456,
+            modified_nanos: 789,
+        };
+        (index, source)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cache_writer_leaves_a_good_cache_alone() {
+        use std::os::unix::fs::MetadataExt;
+        let (index, source) = cache_writer_case();
+        let dir = tempfile::TempDir::new().unwrap();
+        let cache_path = dir.path().join("index.metamcache");
+        let cache = cache_path.to_str().unwrap();
+        write_index_cache(cache, source, &index).unwrap();
+        let first = fs::metadata(&cache_path).unwrap().ino();
+        write_index_cache(cache, source, &index).unwrap();
+        assert_eq!(
+            fs::metadata(&cache_path).unwrap().ino(),
+            first,
+            "a good cache was replaced"
+        );
+        // A cache made for another index is replaced.
+        let changed = IndexSourceFingerprint {
+            modified_nanos: 790,
+            ..source
+        };
+        write_index_cache(cache, changed, &index).unwrap();
+        assert_ne!(fs::metadata(&cache_path).unwrap().ino(), first);
+        assert!(MappedIndex::open(cache, changed).is_ok());
+        assert!(MappedIndex::open(cache, source).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_cache_writers_write_once() {
+        use std::os::unix::fs::MetadataExt;
+        let (index, source) = cache_writer_case();
+        let index = std::sync::Arc::new(index);
+        let dir = tempfile::TempDir::new().unwrap();
+        let cache_path = dir.path().join("index.metamcache");
+        // Another run holds the lock: the writers wait for it, write nothing meanwhile...
+        let held = CacheBuildLock::take(&cache_path).expect("lock file");
+        let writers: Vec<_> = (0..4)
+            .map(|_| {
+                let (index, cache) = (index.clone(), cache_path.clone());
+                std::thread::spawn(move || {
+                    write_index_cache(cache.to_str().unwrap(), source, &index)
+                })
+            })
+            .collect();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let written: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name != "index.metamcache.lock")
+            .collect();
+        assert!(written.is_empty(), "writers did not wait: {written:?}");
+        // ...that run makes the cache (under its lock, as a CacheWrite does) and lets go...
+        let tmp = dir.path().join("made-by-the-holder");
+        {
+            let file = File::create(&tmp).unwrap();
+            let mut writer = BufWriter::new(file);
+            write_mapped_index_cache(&mut writer, source, &index).unwrap();
+            writer.flush().unwrap();
+        }
+        fs::rename(&tmp, &cache_path).unwrap();
+        let made = fs::metadata(&cache_path).unwrap().ino();
+        drop(held);
+        // ...and every waiting writer finds it good and leaves it.
+        for writer in writers {
+            writer.join().unwrap().unwrap();
+        }
+        assert_eq!(
+            fs::metadata(&cache_path).unwrap().ino(),
+            made,
+            "a waiting writer replaced the cache"
+        );
+        let left: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(left.len(), 2, "temporary files left: {left:?}");
+        assert!(MappedIndex::open(cache_path.to_str().unwrap(), source).is_ok());
     }
 
     #[cfg(unix)]
