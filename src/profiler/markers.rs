@@ -565,6 +565,16 @@ pub(crate) struct LengthHistogram {
 impl LengthHistogram {
     const MAX_LEN: usize = 100_000;
 
+    /// Add the lengths counted in `other`.
+    pub(crate) fn merge(&mut self, other: &Self) {
+        if self.counts.len() < other.counts.len() {
+            self.counts.resize(other.counts.len(), 0);
+        }
+        for (count, &more) in self.counts.iter_mut().zip(&other.counts) {
+            *count += more;
+        }
+    }
+
     pub(crate) fn add(&mut self, len: usize) {
         let len = len.min(Self::MAX_LEN);
         if self.counts.len() <= len {

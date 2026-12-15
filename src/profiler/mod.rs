@@ -501,6 +501,16 @@ pub(crate) fn read_count_passes_minimum(read_count: f64, minimum: Option<usize>)
     }
 }
 
+/// Free `value` on a thread of its own, so that nothing waits for it: the evidence of a large
+/// run is hundreds of millions of records, and freeing them takes tens of seconds on one thread.
+/// A process that exits first leaves the rest to the system.
+/// When no thread can start, `value` is freed here.
+pub(crate) fn free_in_background<T: Send + 'static>(value: T) {
+    let _ = std::thread::Builder::new()
+        .name("metax-free".to_string())
+        .spawn(move || drop(value));
+}
+
 pub(crate) fn strip_pair_suffix(read_id: &str) -> &str {
     match read_id.rsplit_once('/') {
         Some((base, "1" | "2")) => base,

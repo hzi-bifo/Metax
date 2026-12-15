@@ -259,8 +259,7 @@ impl MetaxApp {
             log::info!(target: "MAIN", "Command:\n{}", main_command);
         }
         // Resolve or install the taxonomy dump before starting an expensive
-        // mapping run. The taxonomy itself is loaded only after mapping so it
-        // does not increase mapper peak memory.
+        // mapping run.
         let database = self
             .config
             .db
@@ -301,8 +300,24 @@ impl MetaxApp {
         // original FASTQ quality strings.
         let mapping_metadata = self.mapping_metadata_for_thresholds()?;
         let thresholds = self.resolve_thresholds(mapping_metadata.as_ref());
-        let prepared_mapping =
-            self.prepare_mapping(thresholds.mapping_metadata(self.config.genome_level))?;
+        // The database's own taxonomy dump does not depend on the reads: it is loaded on a
+        // thread of its own while the mapping is prepared (one thread, against the mapping's
+        // many), and checked after.
+        let (prepared_mapping, taxonomy) = std::thread::scope(|scope| {
+            let loading = taxonomy_source
+                .is_database_dump()
+                .then(|| scope.spawn(|| taxonomy_source.load()));
+            let prepared_mapping =
+                self.prepare_mapping(thresholds.mapping_metadata(self.config.genome_level));
+            let taxonomy = match loading {
+                Some(loading) => loading
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                None => taxonomy_source.load(),
+            };
+            (prepared_mapping, taxonomy)
+        });
+        let prepared_mapping = prepared_mapping?;
         if self.config.sequencer.is_illumina() {
             log::info!(
                 target: "MAIN",
@@ -315,7 +330,7 @@ impl MetaxApp {
                 self.config.sequencer
             );
         }
-        let taxonomy = taxonomy_source.load()?;
+        let taxonomy = taxonomy?;
         if taxonomy_source.is_database_dump() {
             check_taxonomy(&taxonomy)?;
         }

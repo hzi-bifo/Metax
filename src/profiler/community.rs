@@ -26,9 +26,9 @@ use anyhow::{anyhow, bail, Context, Result};
 
 use crate::db::{DatabaseMetadata, ReferenceType};
 use crate::mapper::tsv::{
-    for_each_metam_mapping_record, for_each_structured_mapping_record, load_shared_metam_profile,
-    open_metam_mapping_reader, total_input_units, MetamMappingReceiver, MetamMappingRecord,
-    MetamParseStats, MetamProfile,
+    for_each_metam_mapping_block, for_each_structured_mapping_record, load_shared_metam_profile,
+    open_metam_mapping_source, total_input_units, MappingSource, MetamMappingReceiver,
+    MetamMappingRecord, MetamParseStats, MetamProfile,
 };
 use crate::progress;
 use crate::taxonomy::Taxonomy;
@@ -280,11 +280,11 @@ impl Profiler {
         if !path.exists() {
             bail!("Metam mapping file {} does not exist", path.display());
         }
-        let reader = open_metam_mapping_reader(path)?;
+        let reader = open_metam_mapping_source(path)?;
         let source = path.display().to_string();
         let lenient = self.cfg.lenient_mapping_input;
-        self.load_metam_records(&source, &db, |on_mapping| {
-            for_each_metam_mapping_record(reader, &source, lenient, on_mapping)
+        self.load_metam_records(&db, |profiler, references, has_marker_genomes| {
+            profiler.read_mapping_file(reader, &source, references, has_marker_genomes, lenient)
         })
     }
 
@@ -300,8 +300,10 @@ impl Profiler {
                 .as_ref()
                 .ok_or_else(|| anyhow!("missing Metax database metadata for streamed mappings"))?,
         );
-        self.load_metam_records(source, &db, |on_mapping| {
-            for_each_structured_mapping_record(receiver, source, on_mapping)
+        self.load_metam_records(&db, |profiler, references, has_marker_genomes| {
+            profiler.read_mapping_records(source, references, has_marker_genomes, |on_mapping| {
+                for_each_structured_mapping_record(receiver, source, on_mapping)
+            })
         })
     }
 
@@ -364,14 +366,9 @@ impl Profiler {
     /// One sample's mappings: the database references resolved, the mapping
     /// records read into per-read bundles, and the run-level settings that
     /// the reads decide.
-    fn load_metam_records<F>(
-        &mut self,
-        source: &str,
-        db: &DatabaseMetadata,
-        feed: F,
-    ) -> Result<MappingData>
+    fn load_metam_records<F>(&mut self, db: &DatabaseMetadata, read: F) -> Result<MappingData>
     where
-        F: FnOnce(&mut OnMapping<'_>) -> Result<MetamParseStats>,
+        F: FnOnce(&Self, &MetamReferences, bool) -> Result<LoadedRecords>,
     {
         log::info!(target: "PROFILER", "Loading Metam coordinate mappings ...");
         let has_marker_genomes = db.uniform_reference_type() != Some(ReferenceType::Genome);
@@ -384,7 +381,7 @@ impl Profiler {
         let (genus_of_species, above_species) =
             self.above_species_inputs(db, &references, &marker_species, has_marker_genomes);
         let lookup = references.mapping_lookup(db)?;
-        let records = self.read_mapping_records(source, &lookup, has_marker_genomes, feed)?;
+        let records = read(self, &lookup, has_marker_genomes)?;
         self.lower_identity_to_alignments(&records.read_alignments);
         let marker_model = if has_marker_genomes {
             let geometry = sample_fragment_geometry(
@@ -578,7 +575,113 @@ impl Profiler {
             Ok(())
         });
         load_progress.finish_and_clear();
-        let parse_stats = parse_result?;
+        self.loaded_records(
+            source,
+            parse_result?,
+            read_map,
+            mapping_records,
+            read_lengths,
+            lone_mates,
+        )
+    }
+
+    /// The records of a staged or saved mapping file, as [`Self::read_mapping_records`] reads
+    /// them (the same bundles in the same order), parsed in blocks on the run's threads
+    /// ([`for_each_metam_mapping_block`]). A block keeps its records as runs of one read; the
+    /// runs go to the read map in file order, so the map gets the same reads in the same order
+    /// and every read the same records in the same order.
+    fn read_mapping_file(
+        &self,
+        reader: MappingSource,
+        source: &str,
+        references: &MetamReferences,
+        has_marker_genomes: bool,
+        lenient: bool,
+    ) -> Result<LoadedRecords> {
+        #[derive(Default)]
+        struct Part {
+            records: usize,
+            runs: Vec<(String, Vec<EvidenceAlignment>)>,
+            read_lengths: LengthHistogram,
+            lone_mates: bool,
+        }
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(self.cfg.threads.max(1))
+            .build()?;
+        let mut read_map: StableReadMap<EvidenceAlignment> = StableReadMap::default();
+        let mut mapping_records = 0usize;
+        let mut read_lengths = LengthHistogram::default();
+        let mut lone_mates = false;
+        let load_progress_options = self.cfg.mapping_load_progress_options();
+        let load_progress = progress::counter(load_progress_options, "Loading mapping records");
+        let is_paired = self.cfg.is_paired;
+        let parse_result = for_each_metam_mapping_block(
+            reader,
+            source,
+            lenient,
+            &pool,
+            Part::default,
+            |part, mapping| {
+                part.records += 1;
+                if is_paired && !mapping.is_paired_evidence() {
+                    return Ok(());
+                }
+                if has_marker_genomes {
+                    part.read_lengths.add(mapping.read_len);
+                    part.lone_mates |= mapping.is_mate_beyond_reference_end();
+                }
+                if let Some((read_id, entry)) = self.entry_from_metam_mapping(mapping, references) {
+                    match part.runs.last_mut() {
+                        Some((read, alignments)) if read.as_str() == read_id => {
+                            alignments.push(entry)
+                        }
+                        _ => part.runs.push((read_id.to_owned(), vec![entry])),
+                    }
+                }
+                Ok(())
+            },
+            |part| {
+                mapping_records += part.records;
+                progress::tick_count(
+                    &load_progress,
+                    "Loading mapping records",
+                    mapping_records as u64,
+                    load_progress_options.interval(),
+                );
+                read_lengths.merge(&part.read_lengths);
+                lone_mates |= part.lone_mates;
+                for (read, alignments) in part.runs {
+                    match read_map.get_mut(read.as_str()) {
+                        Some(known) => known.extend(alignments),
+                        None => {
+                            read_map.insert(read, alignments);
+                        }
+                    }
+                }
+                Ok(())
+            },
+        );
+        load_progress.finish_and_clear();
+        self.loaded_records(
+            source,
+            parse_result?,
+            read_map,
+            mapping_records,
+            read_lengths,
+            lone_mates,
+        )
+    }
+
+    /// The loaded records: the per-read bundles in the read map's order, and the run's counts.
+    fn loaded_records(
+        &self,
+        source: &str,
+        parse_stats: MetamParseStats,
+        read_map: StableReadMap<EvidenceAlignment>,
+        mapping_records: usize,
+        read_lengths: LengthHistogram,
+        lone_mates: bool,
+    ) -> Result<LoadedRecords> {
         if parse_stats.skipped_malformed > 0 {
             log::warn!(
                 target: "PROFILER",

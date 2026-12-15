@@ -90,7 +90,9 @@ use crate::profiler::output::{BestFitReport, ProfileRow, HOST_COLUMNS, PROFILE_C
 use crate::profiler::pathogen::load_pathogen_table;
 use crate::profiler::rollup::GenomeLayout;
 use crate::profiler::unclassified::{self, GenomeReads};
-use crate::profiler::{read_count_passes_minimum, ProfileRank, Profiler, ProfilerConfig};
+use crate::profiler::{
+    free_in_background, read_count_passes_minimum, ProfileRank, Profiler, ProfilerConfig,
+};
 
 mod classify;
 mod genomes;
@@ -452,6 +454,7 @@ fn profile_levels(profiler: &Profiler, data: MappingData) -> Result<()> {
             decisions_table.write(out, &header, &names, &finals)
         })?;
     }
+    free_in_background((fragments, data));
     Ok(())
 }
 
@@ -615,13 +618,12 @@ impl Run<'_> {
             .map(|(fragment, taxid)| (fragments[fragment].read, taxid))
             .collect::<Vec<_>>();
         let mut genomes: HashMap<u32, GenomeEvidence> = HashMap::new();
-        fold_candidate_of(
+        add_hits_on_threads(
             data,
             policy,
             &resolved_fragments,
             (|r| r.0, |r| r.1),
-            |_, candidate| species_hits(candidate),
-            |r, hits| add_hits(&mut genomes, r.1, hits),
+            &mut genomes,
         );
         drop(resolved_fragments);
 
@@ -1721,14 +1723,67 @@ fn species_hits(candidate: Option<&TerminalCandidate>) -> SpeciesHits {
 /// bases and intervals of its other marker genes, which a gene-by-gene
 /// measure counts as covered (genomes of other kinds have none).
 fn add_hits(genomes: &mut HashMap<u32, GenomeEvidence>, taxid: u32, hits: SpeciesHits) {
+    add_hits_where(genomes, taxid, &hits, |_| true);
+}
+
+/// [`add_hits`] for the genomes that are `mine`.
+fn add_hits_where(
+    genomes: &mut HashMap<u32, GenomeEvidence>,
+    taxid: u32,
+    hits: &SpeciesHits,
+    mine: impl Fn(u32) -> bool,
+) {
     for (placement, fits) in &hits.placements {
-        add_placement(genomes, taxid, placement, *fits);
-    }
-    for hit in hits.gene_hits {
-        if let Some(genome) = genomes.get_mut(&hit.assembly_id) {
-            genome.assembly.add_interval(hit.interval);
+        if mine(placement.assembly_id) {
+            add_placement(genomes, taxid, placement, *fits);
         }
     }
+    for hit in &hits.gene_hits {
+        if mine(hit.assembly_id) {
+            if let Some(genome) = genomes.get_mut(&hit.assembly_id) {
+                genome.assembly.add_interval(hit.interval);
+            }
+        }
+    }
+}
+
+/// [`fold_candidate_of`] with [`add_hits`] as the fold, the fold on all threads: the genomes are
+/// shared out among the threads by id, and each thread adds the hits on its genomes in item
+/// order, so that each genome gets the same evidence in the same order as from one thread adding
+/// them all. For the first judgment, which adds the placements of every resolved fragment: on one
+/// thread, that is most of its time, while the other threads wait.
+fn add_hits_on_threads<I: Sync>(
+    data: &MappingData,
+    policy: EvidencePolicy,
+    items: &[I],
+    (read_of, taxid_of): (impl Fn(&I) -> usize + Sync, impl Fn(&I) -> u32 + Sync),
+    genomes: &mut HashMap<u32, GenomeEvidence>,
+) {
+    let shares = rayon::current_num_threads().max(1);
+    let share_of = |id: u32| id as usize % shares;
+    let mut by_share: Vec<HashMap<u32, GenomeEvidence>> =
+        (0..shares).map(|_| HashMap::new()).collect();
+    for (id, genome) in genomes.drain() {
+        by_share[share_of(id)].insert(id, genome);
+    }
+    for block in items.chunks(PARALLEL_BLOCK) {
+        let hits = block
+            .par_iter()
+            .map_init(CandidateScratch::default, |scratch, item| {
+                let rows = &data.read_alignments[read_of(item)].alignments;
+                species_hits(scratch.build_for(rows, policy, taxid_of(item)))
+            })
+            .collect::<Vec<_>>();
+        by_share
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(share, genomes)| {
+                for (item, hits) in block.iter().zip(&hits) {
+                    add_hits_where(genomes, taxid_of(item), hits, |id| share_of(id) == share);
+                }
+            });
+    }
+    genomes.extend(by_share.into_iter().flatten());
 }
 
 /// Add the placements of the fragments `list` for species `taxid` to
@@ -3943,6 +3998,79 @@ mod tests {
         assert_eq!(look(0.0, 0.0, 0.0).0, HashMap::new());
         // Ties along the genome: kept, reported at its genus.
         assert_eq!(look(0.0, 1.0, 1.0).0, HashMap::from([(2, true)]));
+    }
+
+    #[test]
+    fn hits_added_on_all_threads_are_those_added_on_one() {
+        // Reads on genomes of two species each, at different places and identities.
+        let mut reads = Vec::new();
+        for read in 0..2000u32 {
+            let start = (read * 37) % 900_000;
+            let mut rows = Vec::new();
+            for taxid in [1 + read % 5, 6 + (read / 5) % 5] {
+                for k in 0..1 + read % 4 {
+                    let identity = 0.96 + 0.01 * ((read + k) % 4) as f32;
+                    let mut alignment = row(taxid, taxid * 10 + k, identity);
+                    let start = start + 7 * k;
+                    alignment.span = (start, start + 100);
+                    alignment.fixed_chunk = (start / 1000 * 1000, start / 1000 * 1000 + 1000);
+                    alignment.flex_chunk = alignment.span;
+                    rows.push(alignment);
+                }
+            }
+            reads.push(rows);
+        }
+        let data = data(reads);
+        let policy = EvidencePolicy {
+            mode: EvidenceMode::Single,
+            identity: 0.95,
+            mapped_len: 50,
+            fraction: 0.6,
+        };
+        // More items than a block, so that later blocks add to the genomes of earlier ones.
+        let items: Vec<(usize, u32)> = (0..PARALLEL_BLOCK + 5000)
+            .map(|i| {
+                let read = i % 2000;
+                let taxid = if (i / 2000) % 2 == 0 {
+                    1 + read % 5
+                } else {
+                    6 + (read / 5) % 5
+                };
+                (read, taxid as u32)
+            })
+            .collect();
+        let summary = |genomes: &HashMap<u32, GenomeEvidence>| {
+            let mut genomes = genomes
+                .iter()
+                .map(|(id, genome)| format!("{id} {} {:?}", genome.taxid, genome.assembly))
+                .collect::<Vec<_>>();
+            genomes.sort();
+            genomes
+        };
+        let read_of = |item: &(usize, u32)| item.0;
+        let taxid_of = |item: &(usize, u32)| item.1;
+        // Twice, the second time adding to the genomes of the first.
+        let mut one = HashMap::new();
+        let mut all = HashMap::new();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(7)
+            .build()
+            .unwrap();
+        for _ in 0..2 {
+            fold_candidate_of(
+                &data,
+                policy,
+                &items,
+                (read_of, taxid_of),
+                |_, candidate| species_hits(candidate),
+                |item, hits| add_hits(&mut one, item.1, hits),
+            );
+            pool.install(|| {
+                add_hits_on_threads(&data, policy, &items, (read_of, taxid_of), &mut all)
+            });
+            assert_eq!(summary(&one), summary(&all));
+        }
+        assert_eq!(one.len(), 4 * 10);
     }
 
     #[test]

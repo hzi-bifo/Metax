@@ -4,12 +4,15 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
+
+use rayon::prelude::*;
 
 use metam::format::canonical_mapping_identity;
 use metam::mapper::{CandidateBoundary, MapProfile, Mapping};
 
+use super::gzip_members;
 use crate::db::DatabaseMetadata;
 use crate::sequencer::Sequencer;
 
@@ -666,6 +669,406 @@ pub fn open_metam_mapping_reader(path: &Path) -> Result<Box<dyn BufRead>> {
     Ok(Box::new(BufReader::new(reader)))
 }
 
+/// Bytes a block of a mapping file reads before it ends at the next line end
+/// ([`for_each_metam_mapping_block`]).
+const MAPPING_BLOCK_BYTES: usize = 4 << 20;
+
+/// What one block of a mapping file gave ([`for_each_metam_mapping_block`]).
+struct ParsedBlock<T> {
+    part: T,
+    lines: usize,
+    records: usize,
+    /// Malformed lines skipped (lenient), by their line within the block.
+    skipped: Vec<(usize, anyhow::Error)>,
+    /// The sample metadata lines.
+    profiles: Vec<MetamProfile>,
+    /// The error that ended the block, with its line within the block when it is a record's.
+    error: Option<(Option<usize>, anyhow::Error)>,
+}
+
+/// A mapping file opened for [`for_each_metam_mapping_block`] ([`open_metam_mapping_source`]).
+pub enum MappingSource {
+    /// Text, decompressed as it is read when the file is gzip.
+    Text(Box<dyn Read + Send>),
+    /// A gzip file of members that name their lengths ([`gzip_members`]), read compressed: the
+    /// members are decompressed on the pool.
+    Members(Box<dyn Read + Send>),
+}
+
+/// A piece of a mapping file as the reading thread sends it.
+enum Chunk {
+    /// Text that ends at a line end, except at the end of the file.
+    Text(Vec<u8>),
+    /// A compressed member ([`gzip_members::read_member`]).
+    Member(Vec<u8>),
+}
+
+impl Chunk {
+    fn into_text(self) -> std::io::Result<Vec<u8>> {
+        match self {
+            Chunk::Text(text) => Ok(text),
+            Chunk::Member(member) => gzip_members::inflate_member(&member),
+        }
+    }
+}
+
+/// The mapping records of `source` as [`for_each_metam_mapping_record`] reads them, in blocks of
+/// whole lines: one thread reads the file (and decompresses it, unless its members are
+/// decompressed on `pool`), `add` takes each block's records into a part of its own (from
+/// `new_part`) on `pool`, and `merge` takes the parts in file order. The same records,
+/// statistics, warnings and errors, in the same order.
+pub fn for_each_metam_mapping_block<T, N, A, M>(
+    source_file: MappingSource,
+    source: &str,
+    lenient: bool,
+    pool: &rayon::ThreadPool,
+    new_part: N,
+    add: A,
+    merge: M,
+) -> Result<MetamParseStats>
+where
+    T: Send,
+    N: Fn() -> T + Sync,
+    A: Fn(&mut T, MetamMappingRecord<'_>) -> Result<()> + Sync,
+    M: FnMut(T) -> Result<()>,
+{
+    for_each_mapping_block_of(
+        source_file,
+        source,
+        lenient,
+        pool,
+        MAPPING_BLOCK_BYTES,
+        new_part,
+        add,
+        merge,
+    )
+}
+
+/// [`for_each_metam_mapping_block`] with blocks of `block_bytes`.
+#[allow(clippy::too_many_arguments)]
+fn for_each_mapping_block_of<T, N, A, M>(
+    source_file: MappingSource,
+    source: &str,
+    lenient: bool,
+    pool: &rayon::ThreadPool,
+    block_bytes: usize,
+    new_part: N,
+    add: A,
+    mut merge: M,
+) -> Result<MetamParseStats>
+where
+    T: Send,
+    N: Fn() -> T + Sync,
+    A: Fn(&mut T, MetamMappingRecord<'_>) -> Result<()> + Sync,
+    M: FnMut(T) -> Result<()>,
+{
+    let batch = 2 * pool.current_num_threads().max(1);
+    std::thread::scope(|scope| {
+        let (sender, receiver) = sync_channel(batch);
+        scope.spawn(move || match source_file {
+            MappingSource::Text(reader) => read_line_blocks(reader, block_bytes, &sender),
+            MappingSource::Members(reader) => read_members(reader, &sender),
+        });
+        let mut stats = MetamParseStats::default();
+        let mut lines = 0usize;
+        let mut carry = Vec::new();
+        let mut pending: Vec<ParsedBlock<T>> = Vec::new();
+        let mut more = true;
+        // Each batch is decompressed and parsed on the pool while this thread hands the batch
+        // before to `merge`. A batch's read error is returned once the batch before is merged,
+        // and a batch prepared after an error of the batch before is dropped unmerged, so the
+        // records, warnings and errors come in the order of one batch after the other.
+        loop {
+            let mut chunks = Vec::with_capacity(batch);
+            let mut read_error = None;
+            while more && chunks.len() < batch {
+                match receiver.recv() {
+                    Ok(Ok(chunk)) => chunks.push(chunk),
+                    Ok(Err(err)) => {
+                        read_error = Some(err.context(format!("failed reading {source}")));
+                        more = false;
+                    }
+                    Err(_) => more = false,
+                }
+            }
+            let prepare = read_error.is_none() && (!chunks.is_empty() || !carry.is_empty());
+            if !prepare && pending.is_empty() {
+                return read_error.map_or(Ok(stats), Err);
+            }
+            let last = !more;
+            let mut prepared = None;
+            let mut merged = Ok(());
+            pool.in_place_scope(|batch_scope| {
+                if prepare {
+                    let (carry, prepared, new_part, add) =
+                        (&mut carry, &mut prepared, &new_part, &add);
+                    batch_scope.spawn(move |_| {
+                        *prepared = Some(prepare_blocks(
+                            chunks, carry, last, lenient, new_part, add, source,
+                        ));
+                    });
+                }
+                merged = merge_blocks(
+                    std::mem::take(&mut pending),
+                    &mut stats,
+                    &mut lines,
+                    &mut merge,
+                    source,
+                );
+            });
+            merged?;
+            if let Some(err) = read_error {
+                return Err(err);
+            }
+            pending = prepared.transpose()?.unwrap_or_default();
+        }
+    })
+}
+
+/// Decompress `chunks` on the pool, cut them into blocks of whole lines (`carry`, the end of the
+/// batch before that holds no line end, goes first; the rest of this batch becomes the carry, or
+/// a block of its own at the `last` batch), and parse the blocks on the pool.
+fn prepare_blocks<T, N, A>(
+    chunks: Vec<Chunk>,
+    carry: &mut Vec<u8>,
+    last: bool,
+    lenient: bool,
+    new_part: &N,
+    add: &A,
+    source: &str,
+) -> Result<Vec<ParsedBlock<T>>>
+where
+    T: Send,
+    N: Fn() -> T + Sync,
+    A: Fn(&mut T, MetamMappingRecord<'_>) -> Result<()> + Sync,
+{
+    let texts: Vec<std::io::Result<Vec<u8>>> =
+        chunks.into_par_iter().map(Chunk::into_text).collect();
+    let mut blocks = Vec::with_capacity(texts.len() + 1);
+    for text in texts {
+        let text = text.with_context(|| format!("failed reading {source}"))?;
+        blocks.extend(whole_lines(text, carry));
+    }
+    if last && !carry.is_empty() {
+        blocks.push(std::mem::take(carry));
+    }
+    Ok(blocks
+        .par_iter()
+        .map(|block| parse_line_block(block, lenient, new_part(), add))
+        .collect())
+}
+
+/// Hand parsed blocks to `merge` in file order, with the statistics, warnings and errors the
+/// line reader gives at their lines (`lines`: the lines of the file before these blocks).
+fn merge_blocks<T, M>(
+    parsed: Vec<ParsedBlock<T>>,
+    stats: &mut MetamParseStats,
+    lines: &mut usize,
+    merge: &mut M,
+    source: &str,
+) -> Result<()>
+where
+    M: FnMut(T) -> Result<()>,
+{
+    for block in parsed {
+        for profile in block.profiles {
+            if stats.profile.is_some() {
+                bail!("duplicate mapping sample metadata in {source}");
+            }
+            stats.profile = Some(profile);
+        }
+        for (line, err) in &block.skipped {
+            log::warn!(
+                target: "PROFILER",
+                "Skipping malformed mapping line {} in {}: {}",
+                *lines + line,
+                source,
+                err
+            );
+        }
+        stats.skipped_malformed += block.skipped.len();
+        if let Some((line, err)) = block.error {
+            return Err(match line {
+                Some(line) => err.context(format!(
+                    "failed to parse Metam mapping line {} in {}",
+                    *lines + line,
+                    source
+                )),
+                None => err,
+            });
+        }
+        stats.records += block.records;
+        *lines += block.lines;
+        merge(block.part)?;
+    }
+    Ok(())
+}
+
+/// `text` after `carry`, up to its last line end, and the rest as the new carry; `None` when
+/// the two hold no line end.
+fn whole_lines(text: Vec<u8>, carry: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let mut block = if carry.is_empty() {
+        text
+    } else {
+        let mut joined = std::mem::take(carry);
+        joined.extend_from_slice(&text);
+        joined
+    };
+    match block.iter().rposition(|&byte| byte == b'\n') {
+        None => {
+            *carry = block;
+            None
+        }
+        Some(last) => {
+            if last + 1 < block.len() {
+                *carry = block[last + 1..].to_vec();
+                block.truncate(last + 1);
+            }
+            Some(block)
+        }
+    }
+}
+
+/// Send the members of `reader` in order, until the input ends, a read fails (sent as the
+/// error) or nobody receives.
+fn read_members<R: Read>(mut reader: R, sender: &SyncSender<Result<Chunk>>) {
+    loop {
+        match gzip_members::read_member(&mut reader) {
+            Ok(Some(member)) => {
+                if sender.send(Ok(Chunk::Member(member))).is_err() {
+                    return;
+                }
+            }
+            Ok(None) => return,
+            Err(err) => {
+                let _ = sender.send(Err(err.into()));
+                return;
+            }
+        }
+    }
+}
+
+/// Read `reader` in blocks of whole lines (the last block may end without a line end) and send
+/// them in order, until the input ends, a read fails (sent as the error) or nobody receives.
+fn read_line_blocks<R: Read>(
+    mut reader: R,
+    block_bytes: usize,
+    sender: &SyncSender<Result<Chunk>>,
+) {
+    let mut carry = Vec::new();
+    loop {
+        let mut block = std::mem::take(&mut carry);
+        let mut end = false;
+        loop {
+            block.reserve(block_bytes);
+            let read = match (&mut reader)
+                .take(block_bytes as u64)
+                .read_to_end(&mut block)
+            {
+                Ok(read) => read,
+                Err(err) => {
+                    let _ = sender.send(Err(err.into()));
+                    return;
+                }
+            };
+            if read < block_bytes {
+                end = true;
+                break;
+            }
+            if let Some(last) = block.iter().rposition(|&byte| byte == b'\n') {
+                carry = block[last + 1..].to_vec();
+                block.truncate(last + 1);
+                break;
+            }
+        }
+        if !block.is_empty() && sender.send(Ok(Chunk::Text(block))).is_err() {
+            return;
+        }
+        if end {
+            return;
+        }
+    }
+}
+
+/// The lines of one block, read as [`for_each_metam_mapping_record`] reads them: records go to
+/// `add` with `part`, and the block stops at its first error.
+fn parse_line_block<T, A>(block: &[u8], lenient: bool, mut part: T, add: &A) -> ParsedBlock<T>
+where
+    A: Fn(&mut T, MetamMappingRecord<'_>) -> Result<()>,
+{
+    let (mut lines, mut records) = (0usize, 0usize);
+    let (mut skipped, mut profiles, mut error) = (Vec::new(), Vec::new(), None);
+    match std::str::from_utf8(block) {
+        Err(err) => error = Some((None, anyhow!(err).context("mapping file is not UTF-8"))),
+        Ok(text) => {
+            for raw in text.split_inclusive('\n') {
+                lines += 1;
+                let line = raw.trim_end_matches(['\r', '\n']);
+                if line.trim().is_empty() {
+                    continue;
+                }
+                if line.starts_with(SAMPLE_METADATA_PREFIX) {
+                    match parse_sample_metadata_line(line) {
+                        Ok(profile) => profiles.push(profile),
+                        Err(err) => {
+                            error = Some((None, err));
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                if line.starts_with('#') {
+                    continue;
+                }
+                let mapping = match parse_mapping_record(line) {
+                    Ok(mapping) => mapping,
+                    Err(err) if lenient => {
+                        skipped.push((lines, err));
+                        continue;
+                    }
+                    Err(err) => {
+                        error = Some((Some(lines), err));
+                        break;
+                    }
+                };
+                if let Err(err) = add(&mut part, mapping) {
+                    error = Some((None, err));
+                    break;
+                }
+                records += 1;
+            }
+        }
+    }
+    ParsedBlock {
+        part,
+        lines,
+        records,
+        skipped,
+        profiles,
+        error,
+    }
+}
+
+/// A mapping file opened for [`for_each_metam_mapping_block`]: read as members when it is a gzip
+/// file of members that name their lengths, as the mapper writes it, and otherwise decompressed
+/// as it is read when it ends in `.gz`.
+pub fn open_metam_mapping_source(path: &Path) -> Result<MappingSource> {
+    let file = File::open(path)
+        .with_context(|| format!("failed to open Metam output {}", path.display()))?;
+    let mut file = BufReader::with_capacity(1 << 20, file);
+    if path.extension().is_none_or(|extension| extension != "gz") {
+        return Ok(MappingSource::Text(Box::new(file)));
+    }
+    let head = file
+        .fill_buf()
+        .with_context(|| format!("failed to read Metam output {}", path.display()))?;
+    Ok(if gzip_members::starts_with_member(head) {
+        MappingSource::Members(Box::new(file))
+    } else {
+        MappingSource::Text(Box::new(flate2::bufread::MultiGzDecoder::new(file)))
+    })
+}
+
 #[cfg(test)]
 pub fn for_each_metam_mapping<R, F>(
     reader: R,
@@ -1002,6 +1405,182 @@ mod tests {
             candidate_groups: metam::mapper::ReferenceCandidateGroups::new(1, 1),
             candidate_boundary: CandidateBoundary::COMPLETE,
         }
+    }
+
+    /// Mapping lines of `reads` reads with `per_read` records each, a metadata line at the end.
+    fn mapping_text(reads: usize, per_read: usize, malformed_at: Option<usize>) -> String {
+        let mut text = String::from("#metax_mapping\tversion=1\n#read_id\treference_name\n\n");
+        let mut n = 0;
+        for read in 0..reads {
+            for record in 0..per_read {
+                n += 1;
+                if Some(n) == malformed_at {
+                    text.push_str("broken\tline\n");
+                }
+                let mate = 1 + record % 2;
+                text.push_str(&format!(
+                    "read{read}/{mate}\tref{}\t{}\t{}\t0.99\t150\t150\t=\t{mate}\t{}\t0\n",
+                    record % 7,
+                    100 + record,
+                    250 + record,
+                    1 + record / 2
+                ));
+            }
+        }
+        text.push_str(&format!(
+            "{SAMPLE_METADATA_PREFIX}\ttotal_reads={reads}\tmapped_reads={reads}\temitted_records={n}\n"
+        ));
+        text
+    }
+
+    fn sequential(text: &str, lenient: bool) -> (Result<MetamParseStats>, Vec<MetamMapping>) {
+        let mut records = Vec::new();
+        let stats = for_each_metam_mapping(text.as_bytes(), "test", lenient, |mapping| {
+            records.push(mapping);
+            Ok(())
+        });
+        (stats, records)
+    }
+
+    /// `text` read in blocks of `block_bytes`.
+    fn in_blocks(
+        text: &str,
+        lenient: bool,
+        block_bytes: usize,
+    ) -> (Result<MetamParseStats>, Vec<MetamMapping>) {
+        let source = MappingSource::Text(Box::new(std::io::Cursor::new(text.as_bytes().to_vec())));
+        in_blocks_of(source, lenient, block_bytes)
+    }
+
+    /// `text` written as gzip members of `member_bytes` of text and read as members.
+    fn in_members(
+        text: &str,
+        lenient: bool,
+        member_bytes: usize,
+    ) -> (Result<MetamParseStats>, Vec<MetamMapping>) {
+        let mut writer =
+            gzip_members::GzipMemberWriter::with_member_bytes(Vec::new(), member_bytes);
+        for part in text.as_bytes().chunks(13) {
+            writer.write_all(part).unwrap();
+        }
+        let file = writer.finish().unwrap();
+        assert!(gzip_members::starts_with_member(&file));
+        let source = MappingSource::Members(Box::new(std::io::Cursor::new(file)));
+        in_blocks_of(source, lenient, MAPPING_BLOCK_BYTES)
+    }
+
+    fn in_blocks_of(
+        source: MappingSource,
+        lenient: bool,
+        block_bytes: usize,
+    ) -> (Result<MetamParseStats>, Vec<MetamMapping>) {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        let mut records = Vec::new();
+        let stats = for_each_mapping_block_of(
+            source,
+            "test",
+            lenient,
+            &pool,
+            block_bytes,
+            Vec::new,
+            |part: &mut Vec<MetamMapping>, mapping| {
+                part.push(mapping.into_owned());
+                Ok(())
+            },
+            |part| {
+                records.extend(part);
+                Ok(())
+            },
+        );
+        (stats, records)
+    }
+
+    /// Reads `text`, then fails.
+    struct FailingReader {
+        text: std::io::Cursor<Vec<u8>>,
+    }
+
+    impl Read for FailingReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self.text.read(buf)? {
+                0 => Err(std::io::Error::other("disk gone")),
+                read => Ok(read),
+            }
+        }
+    }
+
+    #[test]
+    fn a_read_error_comes_after_the_errors_of_the_lines_before_it() {
+        let failing = |text: String| {
+            MappingSource::Text(Box::new(FailingReader {
+                text: std::io::Cursor::new(text.into_bytes()),
+            }))
+        };
+        // A malformed line early on (in the first of many batches) is the error.
+        let text = mapping_text(300, 7, Some(5));
+        let (stats, _) = in_blocks_of(failing(text), false, 17);
+        let message = format!("{:#}", stats.unwrap_err());
+        assert!(message.contains("line 8"), "{message}");
+        // Without it, the read error, after every line before it.
+        let text = mapping_text(300, 7, None);
+        let (stats, records) = in_blocks_of(failing(text), false, 17);
+        let message = format!("{:#}", stats.unwrap_err());
+        assert!(message.contains("disk gone"), "{message}");
+        assert!(records.len() > 1000, "{}", records.len());
+    }
+
+    #[test]
+    fn mapping_blocks_read_what_the_line_reader_reads_in_the_same_order() {
+        for (malformed_at, lenient) in [(None, false), (Some(777), true)] {
+            let text = mapping_text(300, 7, malformed_at);
+            let (stats, records) = sequential(&text, lenient);
+            let stats = stats.unwrap();
+            // Blocks smaller than a line, a few lines, and larger than the whole text.
+            // Members of 3 bytes end inside lines (a line longer than 16 members ends one).
+            for (members, block_bytes) in [3, 17, 97, 1000, 1 << 20]
+                .into_iter()
+                .flat_map(|bytes| [(false, bytes), (true, bytes)])
+            {
+                let (block_stats, block_records) = if members {
+                    in_members(&text, lenient, block_bytes)
+                } else {
+                    in_blocks(&text, lenient, block_bytes)
+                };
+                let block_stats = block_stats.unwrap();
+                assert_eq!(
+                    format!("{block_records:?}"),
+                    format!("{records:?}"),
+                    "block of {block_bytes} bytes"
+                );
+                assert_eq!(block_stats.records, stats.records);
+                assert_eq!(block_stats.skipped_malformed, stats.skipped_malformed);
+                assert_eq!(block_stats.profile, stats.profile);
+            }
+            assert_eq!(stats.records, 2100);
+            assert_eq!(stats.skipped_malformed, usize::from(lenient));
+        }
+    }
+
+    #[test]
+    fn a_malformed_mapping_line_fails_with_its_line_number_in_blocks_too() {
+        let text = mapping_text(50, 4, Some(123));
+        let (stats, _) = sequential(&text, false);
+        let expected = format!("{:#}", stats.unwrap_err());
+        assert!(expected.contains("line 126"), "{expected}");
+        for block_bytes in [3, 17, 300, 1 << 20] {
+            let (stats, _) = in_blocks(&text, false, block_bytes);
+            assert_eq!(format!("{:#}", stats.unwrap_err()), expected);
+            let (stats, _) = in_members(&text, false, block_bytes);
+            assert_eq!(format!("{:#}", stats.unwrap_err()), expected);
+        }
+        let duplicated = format!(
+            "{text}{SAMPLE_METADATA_PREFIX}\ttotal_reads=1\tmapped_reads=1\temitted_records=1\n"
+        );
+        let (stats, _) = in_blocks(&duplicated.replace("broken\tline\n", ""), false, 64);
+        assert!(format!("{:#}", stats.unwrap_err()).contains("duplicate mapping sample metadata"));
     }
 
     #[test]
