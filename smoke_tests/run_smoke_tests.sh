@@ -662,4 +662,103 @@ assert_exists "$WORK/frac_reused.profile.txt"
 assert_not_exists "$WORK/frac_reused.classify.txt.gz"
 cmp "$WORK/frac.profile.txt" "$WORK/frac_reused.profile.txt"
 
+# A catalogue without NCBI taxids writes labels in place of the taxids and is
+# indexed without a dump; taxa are named by their labels and their tokens.
+LABEL_INDEX_ARGS=(
+  -k 11
+  -w 11
+  --max-occ 100
+  --strobe-start-dist-min 20
+  --strobe-start-dist-max 60
+  --temp-dir "$WORK/stage"
+  --no-taxdmp
+  -t 2
+)
+cat >"$WORK/labels.fa" <<EOF
+>L1|contig1|d:Bacteria;g:GGB1;s:SGB1;t:bin_1
+$REF_SEQ
+EOF
+cat >"$WORK/labels_genus.fa" <<EOF
+>L3|contig1|d:Bacteria;g:GGB3
+$REF_SEQ
+EOF
+run_metax index "$WORK/labels.fa" -o "$WORK/db_labels" "${LABEL_INDEX_ARGS[@]}"
+run_metax index "$WORK/labels_genus.fa" -o "$WORK/db_labels_genus" "${LABEL_INDEX_ARGS[@]}"
+assert_exists "$WORK/db_labels/metax_db.mxi"
+assert_not_exists "$WORK/db_labels/taxdmp.tar.gz"
+assert_not_exists "$WORK/db_labels/metax_taxonomy.tsv.gz"
+gzip -dc "$WORK/db_labels/metax_db.tsv.gz" | grep -q $'^#taxonomy\tlabels$'
+run_metax info --db "$WORK/db_labels" >"$WORK/info_labels.tsv"
+grep -q $'^taxonomy\tlabels$' "$WORK/info_labels.tsv"
+grep -q $'^label_taxa\t4$' "$WORK/info_labels.tsv"
+
+run_metax profile --db "$WORK/db_labels" -i "$WORK/se.fq" -o "$WORK/labels" -t 2 --save-mapping \
+  --save-decisions --min-identity 0.90 --mapped-len 50 --min-mapped-fraction 0.50
+assert_single_row_profile "$WORK/labels.profile.txt" SGB1 s:SGB1 species
+assert_decisions_cover_profile "$WORK/labels.decisions.tsv" "$WORK/labels.profile.txt"
+run_metax profile --reuse-mapping "$WORK/labels.mapping.tsv.gz" --db "$WORK/db_labels" -o "$WORK/labels_reused" -t 2
+cmp "$WORK/labels.profile.txt" "$WORK/labels_reused.profile.txt"
+# With --strain the strain row is named by its label, and the base counts give
+# the species by its token.
+for start in 100 400 700; do
+  fastq "p$start/1" "${REF_SEQ:start:120}" >>"$WORK/labels_r1.fq"
+  fastq "p$start/2" "${REF_SEQ:start:120}" >>"$WORK/labels_r2.fq"
+done
+run_metax profile --db "$WORK/db_labels" -i "$WORK/labels_r1.fq" -I "$WORK/labels_r2.fq" -o "$WORK/labels_strain" \
+  -t 2 --temp-dir "$WORK/stage" --strain --min-identity 0.90 --mapped-len 50 --min-mapped-fraction 0.50
+assert_single_row_profile "$WORK/labels_strain.profile.txt" bin_1 t:bin_1 strain
+[[ "$(grep -v '^#' "$WORK/labels_strain.depth.tsv" | cut -f 1,2 | sort -u | paste -sd ' ')" == $'L1\ts:SGB1' ]]
+[[ "$(grep -v '^#' "$WORK/labels_strain.pileup.tsv" | cut -f 1,2 | sort -u | paste -sd ' ')" == $'L1\ts:SGB1' ]]
+run_metax profile --db "$WORK/db_labels_genus" -i "$WORK/se.fq" -o "$WORK/labels_genus" -t 2 \
+  --temp-dir "$WORK/stage" --min-identity 0.90 --mapped-len 50 --min-mapped-fraction 0.50
+assert_single_row_profile "$WORK/labels_genus.profile.txt" GGB3 g:GGB3 genus
+
+# A database of taxids is profiled without its dump: the taxids name the species.
+run_metax profile --db "$WORK/db_one" --no-taxdmp -i "$WORK/se.fq" -o "$WORK/no_taxdmp" -t 2 \
+  --temp-dir "$WORK/stage" --min-identity 0.90 --mapped-len 50 --min-mapped-fraction 0.50
+assert_single_row_profile "$WORK/no_taxdmp.profile.txt" 100 100 species
+
+# Labels with other characters, numbers among labels and a taxon with two
+# ancestors at one rank stop the index, each listed with its fix.
+cat >"$WORK/labels_bad.fa" <<EOF
+>B1|contig1|g:GGB1;s:SGB 1
+$REF_SEQ
+>B2|contig1|g:GGB1;s:SGB2
+$REF_SEQ
+>B3|contig1|g:GGB2;s:SGB2
+$REF_SEQ
+>B4|contig1|s:100
+$REF_SEQ
+EOF
+if run_metax index "$WORK/labels_bad.fa" -o "$WORK/db_labels_bad" "${LABEL_INDEX_ARGS[@]}" 2>"$WORK/labels_bad.err"; then
+  echo "labels with problems unexpectedly indexed" >&2
+  exit 1
+fi
+assert_not_exists "$WORK/db_labels_bad"
+[[ "$(tail -n +2 "$WORK/db_labels_bad.label_problems.tsv" | cut -f 1 | sort -u | paste -sd ' ')" \
+  == "characters hierarchy mixed" ]]
+grep -q "SGB_1" "$WORK/db_labels_bad.label_problems.tsv"
+
+# A database of labels takes no dump and no host filter, and --no-taxdmp no dump.
+assert_label_error() {
+  local name="$1" expected="$2"
+  shift 2
+  if run_metax "$@" 2>"$WORK/$name.err"; then
+    echo "$* unexpectedly succeeded" >&2
+    exit 1
+  fi
+  grep -q -F -- "$expected" "$WORK/$name.err" || {
+    echo "unexpected error for $*:" >&2
+    cat "$WORK/$name.err" >&2
+    exit 1
+  }
+}
+assert_label_error labels_dump "takes no taxonomy dump (--dmp-dir)" profile --db "$WORK/db_labels" --dmp-dir "$WORK/tax" -i "$WORK/se.fq" \
+  -o "$WORK/labels_dump" -t 2
+assert_label_error labels_host "--host needs a database of NCBI taxids" profile --db "$WORK/db_labels" --host 9606 \
+  --pathogen-table "$WORK/pathogens.tsv" -i "$WORK/se.fq" -o "$WORK/labels_host" -t 2
+assert_label_error labels_index_dump "cannot be used with" index "$WORK/labels.fa" -o "$WORK/db_labels_dump" \
+  "${LABEL_INDEX_ARGS[@]}" --dmp-dir "$WORK/tax"
+assert_label_error labels_attach "names its taxa by labels" attach-taxonomy -d "$WORK/db_labels" --dmp-dir "$WORK/tax"
+
 echo "Metax smoke tests passed: $WORK"
