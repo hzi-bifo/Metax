@@ -80,6 +80,49 @@ pub fn member(data: &[u8]) -> io::Result<Vec<u8>> {
     Ok(member)
 }
 
+/// Text one member holds at most when data is cut into several ([`members`], [`line_members`]),
+/// well below the 4 GiB a member can name.
+pub const MEMBER_TEXT_LIMIT: usize = 1 << 30;
+
+/// `data` compressed as one member (as [`member`]) per `piece` bytes, the last one shorter; data
+/// of at most `piece` bytes, empty data too, is one member.
+pub fn members(data: &[u8], piece: usize) -> io::Result<Vec<u8>> {
+    if data.len() <= piece {
+        return member(data);
+    }
+    let mut members = Vec::new();
+    for part in data.chunks(piece) {
+        members.extend(member(part)?);
+    }
+    Ok(members)
+}
+
+/// `text` compressed as members (as [`member`]) of whole lines of at most `limit` bytes each; a
+/// longer line is a member of its own, and text of at most `limit` bytes is one member.
+pub fn line_members(text: &[u8], limit: usize) -> io::Result<Vec<u8>> {
+    if text.len() <= limit {
+        return member(text);
+    }
+    let mut members = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let end = if rest.len() <= limit {
+            rest.len()
+        } else {
+            match rest[..limit].iter().rposition(|&byte| byte == b'\n') {
+                Some(last) => last + 1,
+                None => rest
+                    .iter()
+                    .position(|&byte| byte == b'\n')
+                    .map_or(rest.len(), |line_end| line_end + 1),
+            }
+        };
+        members.extend(member(&rest[..end])?);
+        rest = &rest[end..];
+    }
+    Ok(members)
+}
+
 /// `data` compressed by `compress` as one member into `member`, which it replaces.
 fn compress_member(compress: &mut Compress, data: &[u8], member: &mut Vec<u8>) -> io::Result<()> {
     let size = u32::try_from(data.len())
@@ -349,5 +392,42 @@ mod tests {
         let result: io::Result<Vec<_>> =
             std::iter::from_fn(|| read_member(&mut mixed).transpose()).collect();
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn data_over_the_limit_takes_several_members_of_pieces_or_whole_lines() {
+        let texts = |file: &[u8]| -> Vec<Vec<u8>> {
+            members(file)
+                .iter()
+                .map(|member| inflate_member(member).unwrap())
+                .collect()
+        };
+        // Pieces of 4 bytes, the last shorter; at most one piece, or nothing, is one member.
+        let data: Vec<u8> = (0..10).collect();
+        assert_eq!(
+            texts(&super::members(&data, 4).unwrap()),
+            [vec![0, 1, 2, 3], vec![4, 5, 6, 7], vec![8, 9]]
+        );
+        assert_eq!(super::members(&data, 10).unwrap(), member(&data).unwrap());
+        assert_eq!(super::members(&[], 4).unwrap(), member(&[]).unwrap());
+        // Whole lines of at most 20 bytes; a longer line alone; short text is one member.
+        let text = b"aaaa\nbbbbbbbbbb\ncccc\ndddddddddddddddddddddddd\nee\nff".to_vec();
+        let parts = texts(&line_members(&text, 20).unwrap());
+        assert_eq!(
+            parts,
+            [
+                b"aaaa\nbbbbbbbbbb\n".to_vec(),
+                b"cccc\n".to_vec(),
+                b"dddddddddddddddddddddddd\n".to_vec(),
+                b"ee\nff".to_vec()
+            ]
+        );
+        assert_eq!(line_members(&text, 100).unwrap(), member(&text).unwrap());
+        let many = lines(5000);
+        let parts = texts(&line_members(&many, 1000).unwrap());
+        assert_eq!(parts.concat(), many);
+        assert!(parts
+            .iter()
+            .all(|part| part.len() <= 1000 && part.ends_with(b"\n")));
     }
 }

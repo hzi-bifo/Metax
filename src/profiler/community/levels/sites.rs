@@ -495,6 +495,7 @@ fn read_depth(prefix: &str, species: &HashSet<u32>) -> Result<HashMap<String, Co
         &index_path,
         &entries,
         species,
+        gzip_members::MEMBER_TEXT_LIMIT,
     )?;
     let mut counted: HashMap<String, Counted> = HashMap::new();
     for (entry, values) in contigs {
@@ -538,17 +539,18 @@ fn read_depth(prefix: &str, species: &HashSet<u32>) -> Result<HashMap<String, Co
 type DepthEntry = (String, u32, String, u64, u64);
 
 /// The positions of the `entries` (in the track's order) of the genomes of `species`, by entry,
-/// from the depth track: one gzip member per genome, in the index's order. The members of
-/// genomes of other species are skipped without decompressing them, the others decompressed in
-/// parallel.
+/// from the depth track: in the index's order, one gzip member per genome, or one per
+/// `member_bytes` bytes of a larger genome. The members of genomes of other species are skipped
+/// without decompressing them, the others decompressed in parallel.
 fn read_depth_members(
     mut reader: BufReader<File>,
     depth_path: &str,
     index_path: &str,
     entries: &[DepthEntry],
     species: &HashSet<u32>,
+    member_bytes: usize,
 ) -> Result<Vec<(usize, Vec<u16>)>> {
-    // (the genome's first and last entry + 1, its positions, its member)
+    // (the genome's first and last entry + 1, its positions, its members)
     let mut wanted = Vec::new();
     let mut first = 0;
     let mut offset = 0u64;
@@ -564,19 +566,26 @@ fn read_depth_members(
             positions += entries[last].3;
             last += 1;
         }
-        let header = gzip_members::read_member_header(&mut reader)
-            .with_context(|| format!("failed reading {depth_path}"))?
-            .with_context(|| format!("{depth_path} ends before genome {genome}"))?;
-        if entries[first..last]
+        let keep = entries[first..last]
             .iter()
-            .any(|entry| species.contains(&entry.1))
-        {
-            let member = header
-                .read_rest(&mut reader)
-                .with_context(|| format!("{depth_path} ends early"))?;
-            wanted.push((first, last, positions, member));
-        } else {
-            reader.seek_relative(header.rest() as i64)?;
+            .any(|entry| species.contains(&entry.1));
+        let mut members = Vec::new();
+        for _ in 0..(2 * positions).div_ceil(member_bytes as u64).max(1) {
+            let header = gzip_members::read_member_header(&mut reader)
+                .with_context(|| format!("failed reading {depth_path}"))?
+                .with_context(|| format!("{depth_path} ends before genome {genome}"))?;
+            if keep {
+                members.push(
+                    header
+                        .read_rest(&mut reader)
+                        .with_context(|| format!("{depth_path} ends early"))?,
+                );
+            } else {
+                reader.seek_relative(header.rest() as i64)?;
+            }
+        }
+        if keep {
+            wanted.push((first, last, positions, members));
         }
         first = last;
     }
@@ -585,9 +594,14 @@ fn read_depth_members(
     }
     let parts = wanted
         .into_par_iter()
-        .map(|(first, last, positions, member)| {
-            let bytes = gzip_members::inflate_member(&member)
-                .with_context(|| format!("failed reading {depth_path}"))?;
+        .map(|(first, last, positions, members)| {
+            let mut bytes = Vec::with_capacity(2 * positions as usize);
+            for member in &members {
+                bytes.extend(
+                    gzip_members::inflate_member(member)
+                        .with_context(|| format!("failed reading {depth_path}"))?,
+                );
+            }
             if bytes.len() as u64 != 2 * positions {
                 bail!(
                     "{depth_path} holds {} positions of genome {}, {index_path} {positions}",
@@ -922,5 +936,51 @@ mod tests {
         assert_eq!(median_above_zero([0.0].into_iter()), 0.0);
         assert_eq!(window_means(&[2, 4, NEAR_STOP | 6]).len(), 1);
         assert_eq!(window_means(&[2, 4, NEAR_STOP | 6])[0], 4.0);
+    }
+
+    #[test]
+    fn a_genome_larger_than_a_member_is_read_from_its_members_in_turn() {
+        // Members of at most 4 bytes (2 positions): the first genome takes 3 members over two
+        // references, the second 1, the third 2.
+        let genomes: [(&str, u32, Vec<Vec<u16>>); 3] = [
+            ("GCF_1", 562, vec![vec![1, 2, 3], vec![4, 5]]),
+            ("GCF_2", 1280, vec![vec![6]]),
+            ("GCF_3", 562, vec![vec![7, 8, 9, 10]]),
+        ];
+        let (mut entries, mut track, mut offset) = (Vec::new(), Vec::new(), 0u64);
+        for (genome, species, contigs) in &genomes {
+            let mut bytes = Vec::new();
+            for (i, values) in contigs.iter().enumerate() {
+                entries.push((
+                    genome.to_string(),
+                    *species,
+                    format!("{genome}_{i}"),
+                    values.len() as u64,
+                    offset,
+                ));
+                offset += values.len() as u64;
+                bytes.extend(values.iter().flat_map(|value| value.to_le_bytes()));
+            }
+            track.extend(gzip_members::members(&bytes, 4).unwrap());
+        }
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), &track).unwrap();
+        let read = |species: &[u32]| {
+            let species: HashSet<u32> = species.iter().copied().collect();
+            let reader = BufReader::new(File::open(file.path()).unwrap());
+            let mut contigs =
+                read_depth_members(reader, "track", "index", &entries, &species, 4).unwrap();
+            contigs.sort();
+            contigs
+        };
+        assert_eq!(
+            read(&[562]),
+            [(0, vec![1, 2, 3]), (1, vec![4, 5]), (3, vec![7, 8, 9, 10])]
+        );
+        assert_eq!(read(&[1280]), [(2, vec![6])]);
+        // Read with one member per genome, the track holds more members than genomes.
+        let reader = BufReader::new(File::open(file.path()).unwrap());
+        let all: HashSet<u32> = [562, 1280].into_iter().collect();
+        assert!(read_depth_members(reader, "track", "index", &entries, &all, 1 << 30).is_err());
     }
 }

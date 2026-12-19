@@ -100,7 +100,10 @@ const GENOMES_PER_BATCH: usize = 256;
 /// (`AlleleRows`) and written here in order, as gzip members that name their length
 /// ([`gzip_members`]): in the allele table, the header and each genome with rows; in the depth
 /// track, one member per genome, in the order of the index, so that a reader finds a genome's
-/// positions without decompressing the others. Any gzip reader reads either file as one text.
+/// positions without decompressing the others. A member holds at most
+/// [`gzip_members::MEMBER_TEXT_LIMIT`] bytes of text: a larger genome's depth takes one member per
+/// that many bytes, its allele rows members of whole lines. Any gzip reader reads either file as
+/// one text.
 pub struct AlleleWriter {
     alleles: BufWriter<File>,
     depth: BufWriter<File>,
@@ -232,11 +235,18 @@ impl AlleleRows {
     }
 
     fn deflate(self) -> Result<AlleleParts> {
+        self.deflate_in(gzip_members::MEMBER_TEXT_LIMIT)
+    }
+
+    /// [`Self::deflate`] with members of at most `limit` bytes of text (an even number, so that
+    /// the depth is cut at whole positions; the allele rows are cut at line ends).
+    fn deflate_in(self, limit: usize) -> Result<AlleleParts> {
+        debug_assert_eq!(limit % 2, 0);
         Ok(AlleleParts {
             alleles: (!self.alleles.is_empty())
-                .then(|| gzip_members::member(&self.alleles))
+                .then(|| gzip_members::line_members(&self.alleles, limit))
                 .transpose()?,
-            depth: gzip_members::member(&self.depth)?,
+            depth: gzip_members::members(&self.depth, limit)?,
             references: self.references,
         })
     }
@@ -847,6 +857,60 @@ mod tests {
             len,
             differences_end,
         }
+    }
+
+    #[test]
+    fn a_genome_larger_than_a_member_takes_several() {
+        use std::io::Read;
+        let directory = tempfile::tempdir().unwrap();
+        let prefix = directory.path().join("sample").display().to_string();
+        let genome = CountedGenome {
+            name: Arc::from("GCF_1"),
+            species: 562,
+            sampled_reads: 10,
+            references: vec![0],
+        };
+        let mut writer = AlleleWriter::create(&prefix).unwrap();
+        let mut rows = AlleleRows::default();
+        rows.reference("contig_1", 5);
+        for position in 0..5 {
+            rows.position(&genome, "contig_1", position, 0, &[2, 1, 0, 0, 0], false)
+                .unwrap();
+        }
+        // Members of at most 4 bytes: the depth in 3, each allele row (longer) in its own.
+        writer
+            .genome(&genome, &rows.deflate_in(4).unwrap())
+            .unwrap();
+        assert_eq!(writer.finish().unwrap(), 5);
+        let read = |path: String| {
+            let mut file = std::io::BufReader::new(File::open(&path).unwrap());
+            let members =
+                std::iter::from_fn(|| gzip_members::read_member(&mut file).unwrap()).count();
+            let mut whole = Vec::new();
+            flate2::read::MultiGzDecoder::new(File::open(&path).unwrap())
+                .read_to_end(&mut whole)
+                .unwrap();
+            (members, whole)
+        };
+        let (members, depth) = read(format!("{prefix}.depth.u16.gz"));
+        assert_eq!(members, 3);
+        assert_eq!(
+            depth,
+            [3u16; 5]
+                .iter()
+                .flat_map(|d| d.to_le_bytes())
+                .collect::<Vec<_>>()
+        );
+        let (members, alleles) = read(format!("{prefix}.alleles.tsv.gz"));
+        assert_eq!(members, 1 + 5);
+        let alleles = String::from_utf8(alleles).unwrap();
+        assert_eq!(
+            alleles
+                .lines()
+                .filter(|line| line.starts_with("GCF_1"))
+                .count(),
+            5
+        );
     }
 
     #[test]

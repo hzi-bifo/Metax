@@ -646,7 +646,7 @@ With `--strain` on short reads, the mapper counts the reads' bases on up to thre
 
 `sample.alleles.tsv.gz` opens with the line `#metax_alleles` `version=1` and the column names, then has one row per position of a counted genome where at least one read shows another base than the genome: `genome`, `species_taxid`, `reference`, `position` (from 0), `genome_base`, `depth`, the reads with `A`, `C`, `G` and `T`, and `near_stop`.
 
-`sample.depth.u16.gz` holds the depth of every position of the counted genomes, one little-endian 16-bit number per position, the reads with a base there (at most 32,767), with the highest bit set near a read stop; `sample.depth.tsv` gives where each reference starts in it (`genome`, `species_taxid`, `reference`, `length`, `offset`). Both gzip files are written as one gzip member per genome; any gzip reader reads them whole.
+`sample.depth.u16.gz` holds the depth of every position of the counted genomes, one little-endian 16-bit number per position, the reads with a base there (at most 32,767), with the highest bit set near a read stop; `sample.depth.tsv` gives where each reference starts in it (`genome`, `species_taxid`, `reference`, `length`, `offset`). Both gzip files are written as one gzip member per genome, and a member holds at most 1 GiB of text: a larger genome, such as the human genome, takes several, in the depth track one per 2^29 positions; any gzip reader reads them whole.
 
 ## 7. Method
 
