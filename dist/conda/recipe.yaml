@@ -9,7 +9,7 @@
 # the package's info/licenses/ metadata, which is where conda expects them.
 
 context:
-  version: "2.1.3"
+  version: "2.1.4"
 
 package:
   name: metax
