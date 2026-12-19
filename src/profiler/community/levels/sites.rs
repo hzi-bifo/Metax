@@ -949,7 +949,7 @@ mod tests {
         ];
         let (mut entries, mut track, mut offset) = (Vec::new(), Vec::new(), 0u64);
         for (genome, species, contigs) in &genomes {
-            let mut bytes = Vec::new();
+            let mut bytes = gzip_members::ZeroRunText::default();
             for (i, values) in contigs.iter().enumerate() {
                 entries.push((
                     genome.to_string(),
@@ -959,9 +959,11 @@ mod tests {
                     offset,
                 ));
                 offset += values.len() as u64;
-                bytes.extend(values.iter().flat_map(|value| value.to_le_bytes()));
+                for value in values {
+                    bytes.extend_from_slice(&value.to_le_bytes());
+                }
             }
-            track.extend(gzip_members::members(&bytes, 4).unwrap());
+            track.extend(bytes.into_members(4).unwrap());
         }
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), &track).unwrap();

@@ -37,6 +37,8 @@ chrono = { version = "0.4", default-features = false, features = ["now"] }
 dirs = "6.0"
 indicatif = { version = "0.17", features = ["rayon"] }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+# Already built for flate2; combines the CRC-32 of a run of zero bytes with the text's.
+crc32fast = "1.4"
 libc = "0.2"
 tempfile = "3.20"
 tar = { version = "0.4", default-features = false }

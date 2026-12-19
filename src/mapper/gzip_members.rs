@@ -5,6 +5,7 @@
 //! subfields they do not know (RFC 1952).
 
 use std::io::{self, Read, Write};
+use std::sync::OnceLock;
 
 use flate2::bufread::GzDecoder;
 use flate2::{Compress, Compression, Crc, FlushCompress, Status};
@@ -80,22 +81,9 @@ pub fn member(data: &[u8]) -> io::Result<Vec<u8>> {
     Ok(member)
 }
 
-/// Text one member holds at most when data is cut into several ([`members`], [`line_members`]),
-/// well below the 4 GiB a member can name.
+/// Text one member holds at most when text is cut into several ([`line_members`],
+/// [`ZeroRunText::into_members`]), well below the 4 GiB a member can name.
 pub const MEMBER_TEXT_LIMIT: usize = 1 << 30;
-
-/// `data` compressed as one member (as [`member`]) per `piece` bytes, the last one shorter; data
-/// of at most `piece` bytes, empty data too, is one member.
-pub fn members(data: &[u8], piece: usize) -> io::Result<Vec<u8>> {
-    if data.len() <= piece {
-        return member(data);
-    }
-    let mut members = Vec::new();
-    for part in data.chunks(piece) {
-        members.extend(member(part)?);
-    }
-    Ok(members)
-}
 
 /// `text` compressed as members (as [`member`]) of whole lines of at most `limit` bytes each; a
 /// longer line is a member of its own, and text of at most `limit` bytes is one member.
@@ -125,11 +113,8 @@ pub fn line_members(text: &[u8], limit: usize) -> io::Result<Vec<u8>> {
 
 /// `data` compressed by `compress` as one member into `member`, which it replaces.
 fn compress_member(compress: &mut Compress, data: &[u8], member: &mut Vec<u8>) -> io::Result<()> {
-    let size = u32::try_from(data.len())
-        .map_err(|_| io::Error::other("gzip member text does not fit in 4 GiB"))?;
     member.clear();
-    member.extend_from_slice(&HEADER_PREFIX);
-    member.extend_from_slice(&[0; 4]);
+    start_member(member);
     compress.reset();
     loop {
         if member.capacity() - member.len() < 1 << 16 {
@@ -145,12 +130,208 @@ fn compress_member(compress: &mut Compress, data: &[u8], member: &mut Vec<u8>) -
     }
     let mut crc = Crc::new();
     crc.update(data);
-    member.extend_from_slice(&crc.sum().to_le_bytes());
-    member.extend_from_slice(&size.to_le_bytes());
-    let length = u32::try_from(member.len())
+    end_member(member, 0, crc.sum(), data.len() as u64)
+}
+
+/// Begin a member at the end of `out`: its header, the length still 0.
+fn start_member(out: &mut Vec<u8>) {
+    out.extend_from_slice(&HEADER_PREFIX);
+    out.extend_from_slice(&[0; 4]);
+}
+
+/// End the member that begins at `start` in `out` after its compressed text: the text's CRC-32
+/// and `size`, and the member's length in its header.
+fn end_member(out: &mut Vec<u8>, start: usize, crc: u32, size: u64) -> io::Result<()> {
+    let size = u32::try_from(size)
+        .map_err(|_| io::Error::other("gzip member text does not fit in 4 GiB"))?;
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&size.to_le_bytes());
+    let length = u32::try_from(out.len() - start)
         .map_err(|_| io::Error::other("gzip member does not fit in 4 GiB"))?;
-    member[HEADER_PREFIX.len()..HEADER_BYTES].copy_from_slice(&length.to_le_bytes());
+    out[start + HEADER_PREFIX.len()..start + HEADER_BYTES].copy_from_slice(&length.to_le_bytes());
     Ok(())
+}
+
+/// Zero bytes in a row that [`ZeroRunText`] keeps as a run: compressing fewer with the text
+/// costs less than starting the next piece of text apart.
+const ZERO_RUN_BYTES: u64 = 8 << 10;
+
+/// The longest run of zero bytes compressed once ([`zero_streams`]): a longer run repeats it.
+const ZERO_STREAM_BITS: u32 = 20;
+
+/// The last block of a deflate stream: empty, in the fixed codes.
+const LAST_EMPTY_BLOCK: [u8; 2] = [0x03, 0x00];
+
+/// Text that is mostly zero bytes, such as a depth track, held with its long runs of zeros as
+/// their length and compressed ([`Self::into_members`]) without passing those runs through the
+/// compressor.
+#[derive(Default)]
+pub struct ZeroRunText {
+    /// The text without its runs.
+    bytes: Vec<u8>,
+    /// The runs of zeros: where each stands in `bytes`, and its length.
+    runs: Vec<(usize, u64)>,
+    /// Zero bytes at the end, not yet placed ([`Self::place_zeros`]).
+    zeros: u64,
+}
+
+impl ZeroRunText {
+    pub fn extend_from_slice(&mut self, bytes: &[u8]) {
+        self.place_zeros();
+        self.bytes.extend_from_slice(bytes);
+    }
+
+    /// Add `count` zero bytes.
+    pub fn zeros(&mut self, count: usize) {
+        self.zeros += count as u64;
+    }
+
+    /// The zero bytes at the end: a run when there are at least [`ZERO_RUN_BYTES`], else text.
+    fn place_zeros(&mut self) {
+        let zeros = std::mem::take(&mut self.zeros);
+        if zeros >= ZERO_RUN_BYTES {
+            self.runs.push((self.bytes.len(), zeros));
+        } else {
+            self.bytes.resize(self.bytes.len() + zeros as usize, 0);
+        }
+    }
+
+    /// The text as members that name their length (as [`member`]) of `limit` bytes of text
+    /// each, the last one shorter; text of at most `limit` bytes, empty text too, is one member.
+    /// A member's deflate stream is a row of pieces that each end on a byte (a sync flush) and
+    /// refer to nothing before them, closed by an empty last block: the text between runs is
+    /// compressed piece by piece, and a run of zeros is copied as runs of 2^k zero bytes
+    /// compressed once ([`zero_streams`]), its CRC-32 combined with the text's
+    /// ([`add_zeros_to_crc`]).
+    pub fn into_members(mut self, limit: usize) -> io::Result<Vec<u8>> {
+        assert!(limit > 0, "a member holds some text");
+        self.place_zeros();
+        let limit = limit as u64;
+        let mut out = Vec::with_capacity(self.bytes.len() / 8 + 64 * self.runs.len() + 1024);
+        let mut compress = Compress::new(Compression::fast(), false);
+        let mut member = PieceMember::start(&mut out);
+        let mut from = 0;
+        for (at, mut zeros) in self.runs.iter().copied().chain([(self.bytes.len(), 0)]) {
+            let mut text = &self.bytes[from..at];
+            while !text.is_empty() {
+                member.make_room(&mut out, limit)?;
+                let (piece, rest) = text.split_at(text.len().min((limit - member.size) as usize));
+                member.text(&mut compress, piece, &mut out)?;
+                text = rest;
+            }
+            while zeros > 0 {
+                member.make_room(&mut out, limit)?;
+                let piece = zeros.min(limit - member.size);
+                member.zeros(piece, &mut out);
+                zeros -= piece;
+            }
+            from = at;
+        }
+        member.end(&mut out)?;
+        Ok(out)
+    }
+}
+
+/// A member of [`ZeroRunText::into_members`] being written to the end of the output.
+struct PieceMember {
+    start: usize,
+    crc: crc32fast::Hasher,
+    size: u64,
+}
+
+impl PieceMember {
+    fn start(out: &mut Vec<u8>) -> Self {
+        let start = out.len();
+        start_member(out);
+        Self {
+            start,
+            crc: crc32fast::Hasher::new(),
+            size: 0,
+        }
+    }
+
+    /// End this member and start the next when it holds `limit` bytes of text.
+    fn make_room(&mut self, out: &mut Vec<u8>, limit: u64) -> io::Result<()> {
+        if self.size == limit {
+            self.end(out)?;
+            *self = Self::start(out);
+        }
+        Ok(())
+    }
+
+    fn text(&mut self, compress: &mut Compress, text: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+        compress_piece(compress, text, out)?;
+        self.crc.update(text);
+        self.size += text.len() as u64;
+        Ok(())
+    }
+
+    fn zeros(&mut self, zeros: u64, out: &mut Vec<u8>) {
+        let streams = zero_streams();
+        for _ in 0..zeros >> ZERO_STREAM_BITS {
+            out.extend_from_slice(&streams[ZERO_STREAM_BITS as usize]);
+        }
+        for k in (0..ZERO_STREAM_BITS).rev() {
+            if zeros >> k & 1 == 1 {
+                out.extend_from_slice(&streams[k as usize]);
+            }
+        }
+        add_zeros_to_crc(&mut self.crc, zeros);
+        self.size += zeros;
+    }
+
+    fn end(&self, out: &mut Vec<u8>) -> io::Result<()> {
+        out.extend_from_slice(&LAST_EMPTY_BLOCK);
+        end_member(out, self.start, self.crc.clone().finalize(), self.size)
+    }
+}
+
+/// `text` compressed by `compress`, started afresh, onto `out`, ending on a byte (a sync flush)
+/// and not in a last block, so that another piece can follow.
+fn compress_piece(compress: &mut Compress, text: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+    compress.reset();
+    loop {
+        if out.capacity() - out.len() < 1 << 12 {
+            out.reserve((text.len() / 4).max(1 << 16));
+        }
+        let consumed = compress.total_in() as usize;
+        compress
+            .compress_vec(&text[consumed..], out, FlushCompress::Sync)
+            .map_err(io::Error::other)?;
+        // The flush is complete once all text is in and room is left over.
+        if compress.total_in() as usize == text.len() && out.len() < out.capacity() {
+            return Ok(());
+        }
+    }
+}
+
+/// Runs of 2^k zero bytes, k from 0 to [`ZERO_STREAM_BITS`], each compressed once as a piece
+/// ([`compress_piece`]) at the best level.
+fn zero_streams() -> &'static [Vec<u8>] {
+    static STREAMS: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
+    STREAMS.get_or_init(|| {
+        let zeros = vec![0u8; 1 << ZERO_STREAM_BITS];
+        let mut compress = Compress::new(Compression::best(), false);
+        (0..=ZERO_STREAM_BITS)
+            .map(|k| {
+                let mut stream = Vec::new();
+                compress_piece(&mut compress, &zeros[..1 << k], &mut stream)
+                    .expect("zeros compress in memory");
+                stream
+            })
+            .collect()
+    })
+}
+
+/// Add `zeros` zero bytes to the text whose CRC-32 is `crc`. Zero bytes multiply the CRC
+/// register by the power of x by which combining two CRCs shifts the first, so the run's own
+/// CRC is the complement of that power applied to the starting register of all ones; it is then
+/// combined like any other.
+fn add_zeros_to_crc(crc: &mut crc32fast::Hasher, zeros: u64) {
+    let mut ones = crc32fast::Hasher::new_with_initial(u32::MAX);
+    ones.combine(&crc32fast::Hasher::new_with_initial_len(0, zeros));
+    let run = !ones.finalize();
+    crc.combine(&crc32fast::Hasher::new_with_initial_len(run, zeros));
 }
 
 impl<W: Write> Write for GzipMemberWriter<W> {
@@ -394,22 +575,15 @@ mod tests {
         assert!(result.is_err());
     }
 
+    fn texts(file: &[u8]) -> Vec<Vec<u8>> {
+        members(file)
+            .iter()
+            .map(|member| inflate_member(member).unwrap())
+            .collect()
+    }
+
     #[test]
-    fn data_over_the_limit_takes_several_members_of_pieces_or_whole_lines() {
-        let texts = |file: &[u8]| -> Vec<Vec<u8>> {
-            members(file)
-                .iter()
-                .map(|member| inflate_member(member).unwrap())
-                .collect()
-        };
-        // Pieces of 4 bytes, the last shorter; at most one piece, or nothing, is one member.
-        let data: Vec<u8> = (0..10).collect();
-        assert_eq!(
-            texts(&super::members(&data, 4).unwrap()),
-            [vec![0, 1, 2, 3], vec![4, 5, 6, 7], vec![8, 9]]
-        );
-        assert_eq!(super::members(&data, 10).unwrap(), member(&data).unwrap());
-        assert_eq!(super::members(&[], 4).unwrap(), member(&[]).unwrap());
+    fn text_over_the_limit_takes_several_members_of_whole_lines() {
         // Whole lines of at most 20 bytes; a longer line alone; short text is one member.
         let text = b"aaaa\nbbbbbbbbbb\ncccc\ndddddddddddddddddddddddd\nee\nff".to_vec();
         let parts = texts(&line_members(&text, 20).unwrap());
@@ -429,5 +603,102 @@ mod tests {
         assert!(parts
             .iter()
             .all(|part| part.len() <= 1000 && part.ends_with(b"\n")));
+    }
+
+    #[test]
+    fn text_with_runs_of_zeros_reads_back_whole_in_members_of_the_limit() {
+        // Bytes, short zero runs (compressed with the text), runs of at least ZERO_RUN_BYTES, and
+        // runs longer than the longest run compressed once.
+        let mut state = 7u64;
+        let mut next = move |below: u64| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) % below
+        };
+        let mut steps: Vec<(bool, usize)> = Vec::new();
+        for round in 0..300 {
+            steps.push(match next(4) {
+                0 => (false, next(300) as usize),
+                1 => (true, next(100) as usize),
+                2 => (true, (ZERO_RUN_BYTES + next(50_000)) as usize),
+                _ if round % 60 == 0 => (true, (2 << ZERO_STREAM_BITS) + 12_345),
+                _ => (false, 1 + next(5) as usize),
+            });
+        }
+        let mut expected = Vec::new();
+        for &(zeros, count) in &steps {
+            if zeros {
+                expected.resize(expected.len() + count, 0);
+            } else {
+                expected.extend((0..count).map(|i| 1 + (i % 7) as u8));
+            }
+        }
+        let build = |steps: &[(bool, usize)]| {
+            let mut text = ZeroRunText::default();
+            for &(zeros, count) in steps {
+                if zeros {
+                    text.zeros(count);
+                } else {
+                    text.extend_from_slice(
+                        &(0..count).map(|i| 1 + (i % 7) as u8).collect::<Vec<_>>(),
+                    );
+                }
+            }
+            text
+        };
+        for limit in [MEMBER_TEXT_LIMIT, 1 << 20, 100_003, 4096] {
+            let file = build(&steps).into_members(limit).unwrap();
+            let mut whole = Vec::new();
+            MultiGzDecoder::new(&file[..])
+                .read_to_end(&mut whole)
+                .unwrap();
+            assert!(whole == expected, "members of {limit}");
+            let parts = texts(&file);
+            assert_eq!(
+                parts.len(),
+                expected.len().div_ceil(limit),
+                "members of {limit}"
+            );
+            for (part, expected) in parts.iter().zip(expected.chunks(limit)) {
+                assert!(part == expected, "members of {limit}");
+            }
+        }
+        // Runs far smaller than the text of the same length compressed.
+        let zeros = build(&[(true, 50 << 20)])
+            .into_members(MEMBER_TEXT_LIMIT)
+            .unwrap();
+        assert!(zeros.len() < 60_000, "{}", zeros.len());
+        // Text of exactly two members; empty text is one empty member, as `member` writes it.
+        let file = build(&[(false, 10), (true, 20_000), (false, 2)])
+            .into_members(20_012 / 2)
+            .unwrap();
+        assert_eq!(texts(&file).len(), 2);
+        let empty = ZeroRunText::default().into_members(4096).unwrap();
+        assert_eq!(empty, member(&[]).unwrap());
+        assert_eq!(
+            texts(&build(&[(true, 3)]).into_members(4096).unwrap()),
+            [vec![0; 3]]
+        );
+    }
+
+    #[test]
+    fn a_run_of_zeros_adds_the_crc_of_its_bytes() {
+        for (text, zeros) in [
+            (&b""[..], 0u64),
+            (b"", 1),
+            (b"abc", 7),
+            (b"xyz\n", 4096),
+            (b"", 1 << 20),
+            (b"q", (1 << 21) + 3),
+        ] {
+            let mut combined = crc32fast::Hasher::new();
+            combined.update(text);
+            add_zeros_to_crc(&mut combined, zeros);
+            let mut plain = crc32fast::Hasher::new();
+            plain.update(text);
+            plain.update(&vec![0; zeros as usize]);
+            assert_eq!(combined.finalize(), plain.finalize(), "{zeros} zeros");
+        }
     }
 }

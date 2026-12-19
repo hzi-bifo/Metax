@@ -87,6 +87,11 @@ fn depth_entry(read: u16, near_stop: bool) -> u16 {
 /// ([`PileupCounts::genome_tables`]): a block that no read reached is passed over.
 const POSITION_BLOCK: usize = 64;
 
+/// Positions of a page of depth counts ([`DepthPages`]). Reads reach a small, scattered part of
+/// the counted genomes: a page is made where a read lands, and every page of a reached reference
+/// has an entry; pages this size hold both in the least memory.
+const DEPTH_PAGE: usize = 512;
+
 /// Counted genomes summarised at a time ([`PileupCounts::write_table`]): their tables are built in
 /// parallel and written in order.
 const GENOMES_PER_BATCH: usize = 256;
@@ -102,8 +107,9 @@ const GENOMES_PER_BATCH: usize = 256;
 /// track, one member per genome, in the order of the index, so that a reader finds a genome's
 /// positions without decompressing the others. A member holds at most
 /// [`gzip_members::MEMBER_TEXT_LIMIT`] bytes of text: a larger genome's depth takes one member per
-/// that many bytes, its allele rows members of whole lines. Any gzip reader reads either file as
-/// one text.
+/// that many bytes, its allele rows members of whole lines. The depth's long runs of zeros, most of
+/// the track, are not compressed but copied ([`gzip_members::ZeroRunText`]). Any gzip reader reads
+/// either file as one text.
 pub struct AlleleWriter {
     alleles: BufWriter<File>,
     depth: BufWriter<File>,
@@ -171,7 +177,7 @@ impl AlleleWriter {
 #[derive(Default)]
 struct AlleleRows {
     alleles: Vec<u8>,
-    depth: Vec<u8>,
+    depth: gzip_members::ZeroRunText,
     /// The genome's references and their lengths, in order.
     references: Vec<(String, usize)>,
 }
@@ -188,18 +194,17 @@ impl AlleleRows {
     /// Start a reference of the genome: its positions follow in order.
     fn reference(&mut self, reference: &str, length: usize) {
         self.references.push((reference.to_string(), length));
-        self.depth.reserve(2 * length);
     }
 
     /// `positions` positions without reads, read bases or read stops near: their depth entries are
     /// 0, as where the genome has no base.
     fn unread(&mut self, positions: usize) {
-        self.depth.resize(self.depth.len() + 2 * positions, 0);
+        self.depth.zeros(2 * positions);
     }
 
-    /// A position where the genome has no base.
+    /// A position where the genome has no base: its depth entry is 0.
     fn no_base(&mut self) {
-        self.depth.extend_from_slice(&0u16.to_le_bytes());
+        self.depth.zeros(2);
     }
 
     /// A position with the genome's base `base` and the reads' `counts` of A, C, G and T.
@@ -246,7 +251,7 @@ impl AlleleRows {
             alleles: (!self.alleles.is_empty())
                 .then(|| gzip_members::line_members(&self.alleles, limit))
                 .transpose()?,
-            depth: gzip_members::members(&self.depth, limit)?,
+            depth: self.depth.into_members(limit)?,
             references: self.references,
         })
     }
@@ -402,20 +407,17 @@ fn shared_stops(sorted: &[u64], min_reads: usize) -> Vec<u64> {
         .collect()
 }
 
-/// Per position of a reference of `length` positions, whether it lies near one of `stops`
-/// (`(position, right)`, sorted; empty when there are none): within [`STOP_INSIDE`] positions on
-/// the stretch's side of a stop or [`STOP_OUTSIDE`] beyond it, or between a right stop and the
-/// nearest left stop at most [`STOP_PAIR_SPAN`] before it (the two sides of one indel), with
-/// [`STOP_OUTSIDE`] around.
-fn near_stops(stops: &[(u32, bool)], length: usize) -> Vec<bool> {
-    if stops.is_empty() {
-        return Vec::new();
-    }
-    let mut near = vec![false; length];
+/// The positions of a reference of `length` positions that lie near one of `stops`
+/// (`(position, right)`, sorted), as sorted, disjoint runs `[start, end)`: within
+/// [`STOP_INSIDE`] positions on the stretch's side of a stop or [`STOP_OUTSIDE`] beyond it, or
+/// between a right stop and the nearest left stop at most [`STOP_PAIR_SPAN`] before it (the two
+/// sides of one indel), with [`STOP_OUTSIDE`] around.
+fn near_stops(stops: &[(u32, bool)], length: usize) -> Vec<(usize, usize)> {
+    let mut near = Vec::new();
     let mut mark = |from: u32, to: u32| {
-        let to = (to as usize).min(length);
-        for slot in near.iter_mut().take(to).skip(from as usize) {
-            *slot = true;
+        let (from, to) = (from as usize, (to as usize).min(length));
+        if from < to {
+            near.push((from, to));
         }
     };
     let lefts: Vec<u32> = stops
@@ -447,7 +449,114 @@ fn near_stops(stops: &[(u32, bool)], length: usize) -> Vec<bool> {
             );
         }
     }
-    near
+    near.sort_unstable();
+    let mut runs: Vec<(usize, usize)> = Vec::with_capacity(near.len());
+    for (from, to) in near {
+        match runs.last_mut() {
+            Some(run) if from <= run.1 => run.1 = run.1.max(to),
+            _ => runs.push((from, to)),
+        }
+    }
+    runs
+}
+
+/// Sorted, disjoint runs of positions `[start, end)`, asked about at increasing positions.
+struct Runs<'a> {
+    runs: &'a [(usize, usize)],
+    at: usize,
+}
+
+impl<'a> Runs<'a> {
+    fn new(runs: &'a [(usize, usize)]) -> Self {
+        Self { runs, at: 0 }
+    }
+
+    /// The first position at or after `position` in a run.
+    fn next_from(&mut self, position: usize) -> Option<usize> {
+        while self.runs.get(self.at).is_some_and(|run| run.1 <= position) {
+            self.at += 1;
+        }
+        self.runs.get(self.at).map(|run| run.0.max(position))
+    }
+
+    /// Whether a run holds a position of `[start, end)`.
+    fn any(&mut self, start: usize, end: usize) -> bool {
+        self.next_from(start).is_some_and(|position| position < end)
+    }
+
+    fn contains(&mut self, position: usize) -> bool {
+        self.next_from(position) == Some(position)
+    }
+}
+
+/// Reads over each position of a counted reference, in pages of [`DEPTH_PAGE`] positions made
+/// when a read first reaches them.
+struct DepthPages(Vec<Option<Box<[u16; DEPTH_PAGE]>>>);
+
+impl DepthPages {
+    fn new(length: usize) -> Self {
+        Self(vec![None; length.div_ceil(DEPTH_PAGE)])
+    }
+
+    /// A read over the positions `[start, end)`.
+    fn add(&mut self, start: usize, end: usize) {
+        let mut position = start;
+        while position < end {
+            let (page, from) = (position / DEPTH_PAGE, position % DEPTH_PAGE);
+            let to = (end - page * DEPTH_PAGE).min(DEPTH_PAGE);
+            let reads = self.0[page].get_or_insert_with(|| Box::new([0; DEPTH_PAGE]));
+            for reads in &mut reads[from..to] {
+                *reads = reads.saturating_add(1);
+            }
+            position = page * DEPTH_PAGE + to;
+        }
+    }
+
+    /// The reads over `position`.
+    fn at(&self, position: usize) -> u16 {
+        self.0[position / DEPTH_PAGE]
+            .as_ref()
+            .map_or(0, |page| page[position % DEPTH_PAGE])
+    }
+
+    /// Whether a read reached a position of `[start, end)`.
+    fn any(&self, start: usize, end: usize) -> bool {
+        let mut position = start;
+        while position < end {
+            let (page, from) = (position / DEPTH_PAGE, position % DEPTH_PAGE);
+            let to = (end - page * DEPTH_PAGE).min(DEPTH_PAGE);
+            if self.0[page]
+                .as_ref()
+                .is_some_and(|reads| reads[from..to].iter().fold(0, |any, &reads| any | reads) != 0)
+            {
+                return true;
+            }
+            position = page * DEPTH_PAGE + to;
+        }
+        false
+    }
+
+    /// The positions of the pages that reads reached, as runs `[start, end)` within a reference of
+    /// `length` positions.
+    fn read_runs(&self, length: usize) -> Vec<(usize, usize)> {
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for (page, reads) in self.0.iter().enumerate() {
+            if reads.is_some() {
+                let (start, end) = (page * DEPTH_PAGE, ((page + 1) * DEPTH_PAGE).min(length));
+                match runs.last_mut() {
+                    Some(run) if run.1 == start => run.1 = end,
+                    _ => runs.push((start, end)),
+                }
+            }
+        }
+        runs
+    }
+}
+
+/// The position of a read base that differs from the genome (a key of
+/// [`PileupCounts::differences`]).
+fn difference_position(key: u64) -> usize {
+    ((key >> 3) & 0xFFFF_FFFF) as usize
 }
 
 /// The overlap of a pair's mates counted once: a stretch of the second mate (from `second_from`
@@ -573,7 +682,7 @@ fn pair_bases(first: &[(u32, u8)], second: &[(u32, u8)], shared: (u32, u32)) -> 
 pub struct PileupCounts {
     counted: CountedGenomes,
     /// Per counted reference that a read reached: reads over each position.
-    depth: HashMap<u32, Vec<u16>>,
+    depth: HashMap<u32, DepthPages>,
     /// `(reference << 35) | (position << 3) | read base code`.
     differences: Vec<u64>,
     /// Where stretches stopped on a mismatch run: `(reference << 33) | (position << 1) | right`.
@@ -596,17 +705,13 @@ impl PileupCounts {
                 self.counted.references[stretch.ref_id as usize],
                 NOT_COUNTED
             );
-            let depth = self
-                .depth
+            self.depth
                 .entry(stretch.ref_id)
-                .or_insert_with(|| vec![0u16; index.reference(stretch.ref_id).len()]);
-            let (start, end) = (
-                stretch.ref_start as usize,
-                (stretch.ref_start + stretch.len) as usize,
-            );
-            for reads in &mut depth[start..end] {
-                *reads = reads.saturating_add(1);
-            }
+                .or_insert_with(|| DepthPages::new(index.reference(stretch.ref_id).len()))
+                .add(
+                    stretch.ref_start as usize,
+                    (stretch.ref_start + stretch.len) as usize,
+                );
             self.differences
                 .extend(buffer.differences_of(i).iter().map(|&(position, code)| {
                     (u64::from(stretch.ref_id) << 35) | (u64::from(position) << 3) | u64::from(code)
@@ -710,6 +815,9 @@ impl PileupCounts {
                 .map(|&key| (((key >> 1) & 0xFFFF_FFFF) as u32, key & 1 == 1))
                 .collect();
             let near = near_stops(&stops, sequence.len());
+            let mut near = Runs::new(&near);
+            let pages = depth.map_or_else(Vec::new, |depth| depth.read_runs(sequence.len()));
+            let mut pages = Runs::new(&pages);
             let first = self
                 .differences
                 .partition_point(|&key| (key >> 35) < u64::from(reference));
@@ -717,28 +825,47 @@ impl PileupCounts {
                 .differences
                 .partition_point(|&key| (key >> 35) <= u64::from(reference));
             let mut differences = self.differences[first..last].iter().peekable();
-            // A block of positions without reads, read bases or read stops near (depth 0, no
-            // differences, not near a stop) holds nothing to count: its bases agree with the genome
-            // at depth 0 and its depth entries are 0. Such blocks are passed over and their bases
-            // added at the end, so that the work follows the positions reads reached, not the
-            // genome's length.
+            // Positions without reads, read bases or read stops near (depth 0, no differences, not
+            // near a stop) hold nothing to count: their bases agree with the genome at depth 0 and
+            // their depth entries are 0. The blocks of such positions are passed over, from one
+            // block that holds something (on a page reads reached, at a read base, near a stop)
+            // to the next, and their bases added at the end, so that the work follows the
+            // positions reads reached, not the genome's length.
             let mut visited_bases = 0usize;
-            for start in (0..sequence.len()).step_by(block) {
+            let mut start = 0;
+            while start < sequence.len() {
+                if !every_block {
+                    let next = [
+                        pages.next_from(start),
+                        differences.peek().map(|&&key| difference_position(key)),
+                        near.next_from(start),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .min()
+                    .map_or(sequence.len(), |next| next - next % block);
+                    if next > start {
+                        if let Some(alleles) = alleles.as_mut() {
+                            alleles.unread(next - start);
+                        }
+                        start = next;
+                        if start == sequence.len() {
+                            break;
+                        }
+                    }
+                }
                 let end = (start + block).min(sequence.len());
                 let reached = every_block
-                    || depth.is_some_and(|depth| {
-                        depth[start..end].iter().fold(0, |any, &reads| any | reads) != 0
-                    })
+                    || depth.is_some_and(|depth| depth.any(start, end))
                     || differences
                         .peek()
-                        .is_some_and(|&&key| (((key >> 3) & 0xFFFF_FFFF) as usize) < end)
-                    || near
-                        .get(start..end)
-                        .is_some_and(|near| near.iter().fold(false, |any, &near| any | near));
+                        .is_some_and(|&&key| difference_position(key) < end)
+                    || near.any(start, end);
                 if !reached {
                     if let Some(alleles) = alleles.as_mut() {
                         alleles.unread(end - start);
                     }
+                    start = end;
                     continue;
                 }
                 for position in start..end {
@@ -747,16 +874,16 @@ impl PileupCounts {
                             alleles.no_base();
                         }
                         while differences
-                            .next_if(|&&key| ((key >> 3) & 0xFFFF_FFFF) as usize == position)
+                            .next_if(|&&key| difference_position(key) == position)
                             .is_some()
                         {}
                         continue;
                     };
                     visited_bases += 1;
-                    let reads = depth.map_or(0, |depth| depth[position]);
+                    let reads = depth.map_or(0, |depth| depth.at(position));
                     let mut counts = [0u16; 5];
                     while let Some(&key) =
-                        differences.next_if(|&&key| ((key >> 3) & 0xFFFF_FFFF) as usize == position)
+                        differences.next_if(|&&key| difference_position(key) == position)
                     {
                         let code = (key & 7) as usize;
                         counts[code.min(PILEUP_NO_BASE as usize)] += 1;
@@ -775,7 +902,7 @@ impl PileupCounts {
                     if read >= 2 {
                         read_twice += 1;
                     }
-                    let near_stop = near.get(position).copied().unwrap_or(false);
+                    let near_stop = near.contains(position);
                     if let Some(alleles) = alleles.as_mut() {
                         alleles.position(genome, name, position, base, &counts, near_stop)?;
                     }
@@ -792,6 +919,7 @@ impl PileupCounts {
                             .or_insert(0) += 1;
                     }
                 }
+                start = end;
             }
             let unread = sequence
                 .len()
@@ -994,6 +1122,59 @@ mod tests {
         RuntimeIndex::new(index)
     }
 
+    /// Depth pages holding `reads` over each position.
+    fn pages_of(reads: &[u16]) -> DepthPages {
+        let mut pages = DepthPages::new(reads.len());
+        for (position, &count) in reads.iter().enumerate() {
+            for _ in 0..count {
+                pages.add(position, position + 1);
+            }
+        }
+        pages
+    }
+
+    #[test]
+    fn depth_pages_count_what_one_array_counts() {
+        let length = 3 * DEPTH_PAGE + 100;
+        let mut pages = DepthPages::new(length);
+        let mut array = vec![0u16; length];
+        // Within a page, across a page end, over several pages, to the end of the reference.
+        for (start, end) in [
+            (0, 10),
+            (DEPTH_PAGE - 5, DEPTH_PAGE + 5),
+            (100, 2 * DEPTH_PAGE + 1),
+            (length - 3, length),
+        ] {
+            pages.add(start, end);
+            for reads in &mut array[start..end] {
+                *reads += 1;
+            }
+        }
+        assert!((0..length).all(|position| pages.at(position) == array[position]));
+        for (start, end) in [
+            (0, 1),
+            (10, 100),
+            (2 * DEPTH_PAGE + 1, length - 3),
+            (0, length),
+        ] {
+            assert_eq!(
+                pages.any(start, end),
+                array[start..end].iter().any(|&reads| reads > 0),
+                "{start}..{end}"
+            );
+        }
+        assert_eq!(pages.read_runs(length), [(0, length)]);
+        // A page is made only where a read lands.
+        let mut one = DepthPages::new(length);
+        one.add(2 * DEPTH_PAGE + 3, 2 * DEPTH_PAGE + 4);
+        assert_eq!(one.0.iter().filter(|page| page.is_some()).count(), 1);
+        assert_eq!(one.read_runs(length), [(2 * DEPTH_PAGE, 3 * DEPTH_PAGE)]);
+        assert_eq!(
+            one.read_runs(2 * DEPTH_PAGE + 10),
+            [(2 * DEPTH_PAGE, 2 * DEPTH_PAGE + 10)]
+        );
+    }
+
     #[test]
     fn passing_over_unread_blocks_gives_what_visiting_every_position_gives() {
         let mut first: Vec<u8> = (0..1000)
@@ -1030,10 +1211,10 @@ mod tests {
             }
         }
         depth[703] = 40_000;
-        counts.depth.insert(0, depth);
+        counts.depth.insert(0, pages_of(&depth));
         let mut depth = vec![0u16; 200];
         depth[..30].fill(1);
-        counts.depth.insert(2, depth);
+        counts.depth.insert(2, pages_of(&depth));
         let key =
             |reference: u64, position: u64, code: u64| (reference << 35) | (position << 3) | code;
         counts.differences = vec![
@@ -1174,23 +1355,7 @@ mod tests {
     #[test]
     fn positions_near_stops_are_marked() {
         assert!(near_stops(&[], 1000).is_empty());
-        let marked = |stops: &[(u32, bool)]| -> Vec<(usize, usize)> {
-            // The marked runs as [start, end).
-            let near = near_stops(stops, 1000);
-            let mut runs = Vec::new();
-            let mut start = None;
-            for (position, &is_near) in near.iter().chain(std::iter::once(&false)).enumerate() {
-                match (is_near, start) {
-                    (true, None) => start = Some(position),
-                    (false, Some(from)) => {
-                        runs.push((from, position));
-                        start = None;
-                    }
-                    _ => {}
-                }
-            }
-            runs
-        };
+        let marked = |stops: &[(u32, bool)]| near_stops(stops, 1000);
         // A right stop: 50 before, 10 after; a left stop: 10 before, 50 after.
         assert_eq!(marked(&[(500, true)]), vec![(450, 510)]);
         assert_eq!(marked(&[(500, false)]), vec![(490, 550)]);
@@ -1206,6 +1371,16 @@ mod tests {
             marked(&[(20, true), (990, false)]),
             vec![(0, 30), (980, 1000)]
         );
+        // Overlapping and touching marks are one run.
+        assert_eq!(marked(&[(500, true), (530, true)]), vec![(450, 540)]);
+        assert_eq!(marked(&[(500, true), (560, true)]), vec![(450, 570)]);
+        // The runs asked about at increasing positions.
+        let runs = [(10, 20), (40, 41)];
+        let mut near = Runs::new(&runs);
+        assert_eq!(near.next_from(0), Some(10));
+        assert!(near.contains(15) && !near.contains(20));
+        assert!(!near.any(21, 40) && near.any(21, 41));
+        assert_eq!(near.next_from(41), None);
     }
 
     #[test]

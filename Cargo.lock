@@ -589,6 +589,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "clap",
+ "crc32fast",
  "csv",
  "dirs",
  "env_logger",
