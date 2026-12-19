@@ -48,6 +48,14 @@ fn run_db_info(path: &Path) -> Result<()> {
     print_kv("mapping_index", metadata.metam_index.display());
     print_kv("fractional", metadata.is_fractional);
     print_metadata_summary(&metadata);
+    // The taxonomy fields hold NCBI taxids, or labels (`metax index --no-taxdmp`).
+    match &metadata.labels {
+        Some(labels) => {
+            print_kv("taxonomy", "labels");
+            print_kv("label_taxa", labels.len());
+        }
+        None => print_kv("taxonomy", "taxids"),
+    }
     print_taxonomy_summary(&database_directory(path)?)?;
     if metadata.metam_index.exists() {
         print_index_summary(&metadata.metam_index)?;

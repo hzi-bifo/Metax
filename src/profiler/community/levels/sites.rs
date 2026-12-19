@@ -39,6 +39,8 @@ use super::consensus::{depth_weighted, Allele};
 use crate::mapper::gzip_members;
 use crate::profiler::genome_diff::compare;
 use crate::profiler::ProfilerConfig;
+use crate::taxonomy::labels::taxid_of_key;
+use crate::taxonomy::LabelTaxa;
 
 /// Bases of the first genome per window of the evenness test.
 const WINDOW: u32 = 10_000;
@@ -172,7 +174,13 @@ impl SiteData {
                 .or_default()
                 .push(id as u32);
         }
-        let counted = read_tables(prefix, species)?;
+        let counted = read_tables(
+            prefix,
+            &Species {
+                taxa: species,
+                labels: db.labels.as_deref(),
+            },
+        )?;
         log::info!(
             target: "PROFILER",
             "Reads' bases at {} counted genomes of {} species read from {prefix}.alleles.tsv.gz.",
@@ -354,7 +362,7 @@ impl SiteData {
 /// genome and reference: the allele table at `prefix`, for the genomes of `species`.
 type Alleles = HashMap<(String, String), Vec<Allele>>;
 
-fn read_alleles(prefix: &str, species: &HashSet<u32>) -> Result<Alleles> {
+fn read_alleles(prefix: &str, species: &Species) -> Result<Alleles> {
     let alleles_path = format!("{prefix}.alleles.tsv.gz");
     let file =
         File::open(&alleles_path).with_context(|| format!("failed to open {alleles_path}"))?;
@@ -403,7 +411,7 @@ fn read_alleles(prefix: &str, species: &HashSet<u32>) -> Result<Alleles> {
 /// genome is of one of `species`; `None` for a comment or a row of another species.
 fn allele_row<'a>(
     line: &'a str,
-    species: &HashSet<u32>,
+    species: &Species,
     path: &str,
 ) -> Result<Option<((&'a str, &'a str), Allele)>> {
     if line.starts_with('#') {
@@ -414,9 +422,9 @@ fn allele_row<'a>(
     let genome = fields.next().with_context(malformed)?;
     let taxid = fields
         .next()
-        .and_then(|field| field.parse::<u32>().ok())
+        .and_then(|field| species.of(field))
         .with_context(malformed)?;
-    if !species.contains(&taxid) {
+    if !species.taxa.contains(&taxid) {
         return Ok(None);
     }
     let reference = fields.next().with_context(malformed)?;
@@ -440,7 +448,7 @@ fn allele_row<'a>(
 
 /// The depth and allele tables at `prefix`, for the counted genomes of `species`; the two
 /// tables are read at once.
-fn read_tables(prefix: &str, species: &HashSet<u32>) -> Result<HashMap<String, Counted>> {
+fn read_tables(prefix: &str, species: &Species) -> Result<HashMap<String, Counted>> {
     let (counted, alleles) = rayon::join(
         || read_depth(prefix, species),
         || read_alleles(prefix, species),
@@ -460,7 +468,7 @@ fn read_tables(prefix: &str, species: &HashSet<u32>) -> Result<HashMap<String, C
 
 /// The depth table at `prefix` and the reads of the pileup table, for the counted genomes of
 /// `species`.
-fn read_depth(prefix: &str, species: &HashSet<u32>) -> Result<HashMap<String, Counted>> {
+fn read_depth(prefix: &str, species: &Species) -> Result<HashMap<String, Counted>> {
     let index_path = format!("{prefix}.depth.tsv");
     let file = File::open(&index_path).with_context(|| format!("failed to open {index_path}"))?;
     let mut entries = Vec::new();
@@ -473,14 +481,11 @@ fn read_depth(prefix: &str, species: &HashSet<u32>) -> Result<HashMap<String, Co
         if fields.len() < 5 {
             bail!("malformed line in {index_path}: {line}");
         }
-        let number = |i: usize| -> Result<u64> {
-            fields[i]
-                .parse::<u64>()
-                .with_context(|| format!("malformed line in {index_path}: {line}"))
-        };
+        let malformed = || format!("malformed line in {index_path}: {line}");
+        let number = |i: usize| -> Result<u64> { fields[i].parse::<u64>().with_context(malformed) };
         entries.push((
             fields[0].to_string(),
-            number(1)? as u32,
+            species.of(fields[1]).with_context(malformed)?,
             fields[2].to_string(),
             number(3)?,
             number(4)?,
@@ -494,7 +499,7 @@ fn read_depth(prefix: &str, species: &HashSet<u32>) -> Result<HashMap<String, Co
         &depth_path,
         &index_path,
         &entries,
-        species,
+        species.taxa,
         gzip_members::MEMBER_TEXT_LIMIT,
     )?;
     let mut counted: HashMap<String, Counted> = HashMap::new();
@@ -532,6 +537,20 @@ fn read_depth(prefix: &str, species: &HashSet<u32>) -> Result<HashMap<String, Co
         }
     }
     Ok(counted)
+}
+
+/// The species whose counted genomes are read, and the taxa of a label database, whose tables
+/// write a species as its token.
+struct Species<'a> {
+    taxa: &'a HashSet<u32>,
+    labels: Option<&'a LabelTaxa>,
+}
+
+impl Species<'_> {
+    /// The species written as `key`.
+    fn of(&self, key: &str) -> Option<u32> {
+        taxid_of_key(key, self.labels)
+    }
 }
 
 /// A reference of the depth index: its genome, species, reference, length and offset in the
@@ -822,6 +841,10 @@ mod tests {
 
     fn read(prefix: &str, species: &[u32]) -> Result<ReadTables> {
         let species: HashSet<u32> = species.iter().copied().collect();
+        let species = Species {
+            taxa: &species,
+            labels: None,
+        };
         Ok(read_tables(prefix, &species)?
             .into_iter()
             .map(|(genome, counted)| {

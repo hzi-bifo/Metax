@@ -277,7 +277,8 @@ pub struct CountedGenomes {
 #[derive(Debug)]
 struct CountedGenome {
     name: Arc<str>,
-    species: u32,
+    /// Its species as the tables write it.
+    species: Box<str>,
     sampled_reads: u64,
     /// Its references, in index order.
     references: Vec<u32>,
@@ -378,7 +379,10 @@ pub fn choose_counted_genomes(
             slot_of_genome[genome as usize] = slot as u32;
             CountedGenome {
                 name: Arc::clone(&names[genome as usize]),
-                species: species_of_genome[genome as usize],
+                species: database
+                    .taxon_key(species_of_genome[genome as usize])
+                    .to_string()
+                    .into(),
                 sampled_reads: counts[genome as usize],
                 references: Vec::new(),
             }
@@ -994,7 +998,7 @@ mod tests {
         let prefix = directory.path().join("sample").display().to_string();
         let genome = CountedGenome {
             name: Arc::from("GCF_1"),
-            species: 562,
+            species: "562".into(),
             sampled_reads: 10,
             references: vec![0],
         };
@@ -1048,7 +1052,7 @@ mod tests {
         let prefix = directory.path().join("sample").display().to_string();
         let genome = CountedGenome {
             name: Arc::from("GCF_1"),
-            species: 562,
+            species: "562".into(),
             sampled_reads: 10,
             references: vec![0],
         };
@@ -1194,7 +1198,7 @@ mod tests {
         ]);
         let genome = CountedGenome {
             name: Arc::from("GCF_1"),
-            species: 562,
+            species: "562".into(),
             sampled_reads: 10,
             references: vec![0, 1, 2],
         };

@@ -196,6 +196,11 @@ pub(super) struct Names<'a> {
 }
 
 impl Names<'_> {
+    /// Taxon `taxid` as the tables write it.
+    pub(super) fn key(&self, taxid: u32) -> String {
+        self.taxonomy.key(taxid).to_string()
+    }
+
     pub(super) fn taxon(&self, taxid: u32) -> String {
         self.taxonomy
             .get_name(taxid)
@@ -521,16 +526,16 @@ impl<'n> DecisionRow<'n> {
         }
     }
 
-    fn fields(&self) -> [String; DECISION_COLUMNS.len()] {
+    fn fields(&self, names: &Names) -> [String; DECISION_COLUMNS.len()] {
         let coverage = self.coverage.as_ref();
         let measured = |value: fn(&EvidenceCoverage) -> String| coverage.map_or_else(na, value);
         let count = |value: Option<f64>| value.map_or_else(na, |v| format!("{v:.0}"));
         let finals = |i: usize| self.finals.map_or_else(na, |f| format_five(f[i]));
         [
             self.rank.to_string(),
-            self.taxid.to_string(),
+            names.key(self.taxid),
             self.name.clone(),
-            self.parent.map_or_else(na, |t| t.to_string()),
+            self.parent.map_or_else(na, |t| names.key(t)),
             self.genome.map_or_else(na, str::to_string),
             self.decided.to_string(),
             self.reads.clone(),
@@ -624,7 +629,7 @@ impl Decisions<'_> {
     ) -> std::io::Result<()> {
         out.write_all(header.lines("decisions", &DECISION_COLUMNS).as_bytes())?;
         for row in self.rows(names, finals) {
-            writeln!(out, "{}", row.fields().join("\t"))?;
+            writeln!(out, "{}", row.fields(names).join("\t"))?;
         }
         Ok(())
     }
@@ -747,7 +752,7 @@ impl Decisions<'_> {
             if let Some(named) = self.named_first.get(&taxid) {
                 let named = named
                     .iter()
-                    .map(|&unit| format!("{} ({unit})", names.taxon(unit)))
+                    .map(|&unit| format!("{} ({})", names.taxon(unit), names.key(unit)))
                     .collect::<Vec<_>>();
                 reason = format!("{reason}: {}", named.join(", "));
             }
@@ -1094,7 +1099,8 @@ impl Decisions<'_> {
                 .iter()
                 .map(|&(taxid, reads)| {
                     format!(
-                        "{taxid} ({reads:.0} reads; {})",
+                        "{} ({reads:.0} reads; {})",
+                        names.key(taxid),
                         self.outcomes[&taxid].why_at_genus()
                     )
                 })
@@ -1665,7 +1671,7 @@ mod tests {
             .delimiter(b'\t')
             .from_writer(Vec::new());
         final_row(1, "species", 10, 5.0, 100.0)
-            .write(&mut writer)
+            .write(&mut writer, &Taxonomy::of_reference_taxa([]))
             .unwrap();
         let text = String::from_utf8(writer.into_inner().unwrap()).unwrap();
         assert_eq!(text.split('\t').count(), PROFILE_COLUMNS.len());

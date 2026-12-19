@@ -39,11 +39,10 @@ use super::rollup::{AboveSpeciesInputs, GenomeLayout};
 use super::unclassified::{self, MarkerSpecies, ReferenceKind};
 use super::{
     coverage_passes, log_reference_taxonomy_adjustments, log_resolved_profiler_parameters,
-    parse_reference_taxonomy, push_string_keyed_value, record_genome_sampling_scale,
-    record_reference_taxonomy_adjustment, sampling_scale_from_sizes, scale_automatic_chunk_breadth,
-    strip_pair_suffix, ProfileMode, ProfileRank, Profiler, ProfilerConfig, ReferenceTaxonomy,
-    ReferenceTaxonomyAdjustments, ReferenceTaxonomyResolver, ResolvedProfilerParameters,
-    StableReadMap, UnresolvedReferences,
+    push_string_keyed_value, record_genome_sampling_scale, record_reference_taxonomy_adjustment,
+    sampling_scale_from_sizes, scale_automatic_chunk_breadth, strip_pair_suffix, ProfileMode,
+    ProfileRank, Profiler, ProfilerConfig, ReferenceTaxonomy, ReferenceTaxonomyAdjustments,
+    ReferenceTaxonomyResolver, ResolvedProfilerParameters, StableReadMap, UnresolvedReferences,
 };
 
 /// Fixed coordinate radius around each read span for fixed-chunk coverage.
@@ -439,7 +438,7 @@ impl Profiler {
             let declared = match previous_taxonomy {
                 Some((field, taxonomy)) if field == &*reference.taxonomy_field => taxonomy,
                 _ => {
-                    let taxonomy = parse_reference_taxonomy(&reference.taxonomy_field)
+                    let taxonomy = ReferenceTaxonomy::of_field(db, &reference.taxonomy_field)
                         .with_context(|| {
                             format!(
                                 "invalid taxonomy metadata for reference '{}'",
@@ -1253,6 +1252,7 @@ mod tests {
                 metam_index: std::path::PathBuf::from("metax_db.mxi"),
                 references: Vec::new(),
                 is_fractional: fractional,
+                labels: None,
             }));
             let profiler = Profiler::new(cfg, test_taxonomy(directory.path()));
             let mapping_data = MappingData {

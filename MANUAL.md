@@ -46,7 +46,7 @@ smoke_tests/run_smoke_tests.sh
 
 ## 2. Taxonomy Files
 
-Metax needs NCBI-style taxonomy dump files. `metax profile` takes the first of:
+Metax needs NCBI-style taxonomy dump files, except for a database of catalogue labels, which takes its taxonomy from the labels (§3.4). `metax profile` takes the first of:
 
 1. the directory given with `--dmp-dir`;
 2. `taxdmp/` in the database directory, if present: a folder of dump files, for example the archive below unpacked by hand. If this folder lacks a dump file or cannot be read, Metax stops rather than use another taxonomy;
@@ -115,7 +115,7 @@ Fields:
 
 - `genome_id`: identifier of the genome or assembly. All contigs of one genome share this value.
 - `sequence_id`: identifier of the contig or sequence, unique within the genome.
-- `taxonomy`: one or more `prefix:taxid` pairs separated by `;`, naming the lowest confidently known rank(s).
+- `taxonomy`: one or more `prefix:taxid` pairs separated by `;`, naming the lowest confidently known rank(s). Each prefix names its rank, so the pairs may come in any order. A catalogue without NCBI taxids writes labels in place of the taxids (§3.4).
 - `genome_size` (optional): total genome length in bases. When omitted it is computed from the summed contig lengths.
 
 Supported taxonomy prefixes:
@@ -130,6 +130,7 @@ Supported taxonomy prefixes:
 | `c` | class |
 | `p` | phylum |
 | `k` | kingdom |
+| `d` | domain (superkingdom in dumps before 2025) |
 
 Examples:
 
@@ -143,7 +144,7 @@ Rules:
 
 - If the strain or subspecies is known, include both `t:<strain_taxid>` and `s:<species_taxid>`.
 - If only the species or a higher rank is known, include only that rank.
-- The label must lead to a taxon that the dump ranks as species, genus, family, order, class, phylum, kingdom or superkingdom, at the label or among its ancestors. A taxon without one, such as a taxon ranked `domain` directly below the root, is accepted by `metax index` but stops `metax profile` after mapping, unless `--skip-missing-taxa` skips its references.
+- The label must lead to a taxon that the dump ranks as species, genus, family, order, class, phylum, kingdom, domain or superkingdom, at the label or among its ancestors. A taxon without one, such as `cellular organisms` (rank `cellular root`), is accepted by `metax index` but stops `metax profile` after mapping, unless `--skip-missing-taxa` skips its references.
 - The sequences of one genome do not need to be adjacent in the FASTA, but all of them must carry the same taxonomy and, when given, the same `genome_size`.
 - Malformed headers, unsupported prefixes, duplicate contigs within a genome, and inconsistent taxonomies or genome sizes are rejected with an explanatory error.
 - If a provided `genome_size` is larger than the summed contig lengths, indexing warns that only part of the genome is represented. If it is smaller, indexing fails.
@@ -164,6 +165,36 @@ Rewrite the headers with `seqkit replace` or a similar tool, then validate the f
 grep '^>' renamed_genomes.fa | head
 ```
 
+### 3.4 Catalogues without NCBI taxids
+
+Catalogues of species-level genome bins and metagenome-assembled genomes name their taxa by labels of their own, such as `SGB15091`, `MGYG000000001` or `ERR1190946_bin.3`, sometimes with a lineage of labels above them. `metax index --no-taxdmp` indexes such a FASTA without a taxonomy dump: none is read, looked up or downloaded, and the database records that its taxa are labels. The headers have the shape of §3.2, with labels in place of taxids:
+
+```text
+>SGB15091_rep|ctg7|d:Bacteria;p:Firmicutes;o:Clostridiales;f:FGB1234;g:GGB9602;s:SGB15091
+>SGB15091_rep|ctg8|d:Bacteria;p:Firmicutes;o:Clostridiales;f:FGB1234;g:GGB9602;s:SGB15091
+>bin_77|ctg1|s:SGB15091
+>bin_78|ctg1|g:GGB9602;s:SGB20001;t:bin_78
+```
+
+```bash
+metax index catalogue.fa -o db_catalogue --no-taxdmp -t 20
+metax profile -d db_catalogue -i R1.fastq.gz -I R2.fastq.gz -o sample -t 20
+```
+
+Rules:
+
+- A label holds only letters, digits, `_`, `.` and `-`. Write the tokens from the highest rank down, as above; any order is read the same, and the database stores them in this order.
+- A taxon is its rank and label: `o:Bacteria_unclassified` and `f:Bacteria_unclassified` are two taxa, so a placeholder may repeat down one lineage, as in `d:Bacteria;p:Bacteria_unclassified;c:Bacteria_unclassified;g:GGB1;s:SGB1`.
+- Every token above a taxon in a header is its ancestor at that rank, over all genomes: `bin_77` above takes the lineage that the other genomes give `s:SGB15091`. A taxon has at most one ancestor at each rank, also through its descendants: when `s:S1` lies in `g:G1` in one genome and in `f:F2` in another, `g:G1` lies in `f:F2`, and a genome that puts `g:G1` in another family is an error. Ranks may be left out where they are not known.
+- Lineages that write the domain as `k__` give it as `d:` here (`k:` is the kingdom, a rank below the domain); `d__` maps to `d:`.
+- Numbers alone are labels too, but a FASTA that mixes numbers and labels is rejected: NCBI taxids are indexed with their dump, without `--no-taxdmp`.
+
+Problems stop the index before it is built: labels with other characters, with a replacement (each run of other characters as one `_`, none at the ends) and a note when the replacement is already a label of that rank or would also replace another; empty labels; numbers among labels; and taxa with two ancestors at one rank. The message lists up to 20 genomes of each kind with the problem and its fix, and `<output>.label_problems.tsv` beside the output folder lists every one, with the columns `kind`, `genome`, `token`, `problem` and `fix`. A `|` or `;` inside a label breaks the header or its tokens and is reported as such; a `|` in the last label of a header without a genome size reads as a genome size.
+
+`metax profile` needs no option for such a database and takes no dump; `--dmp-dir` is an error, and so is `--host`, which needs NCBI taxids. Names are the labels, ranks those of the prefixes, and the rows above species (§7.8) follow the lineages. Every taxid column, the taxids in decision reasons and the `species_taxid` column of the base counts (§6.5) hold the taxon's token, such as `s:SGB15091`. The prophage check (§7.7) finds the viruses, bacteria and archaea by the domains `d:Viruses`, `d:Bacteria` and `d:Archaea`.
+
+`metax profile --no-taxdmp` profiles a database of NCBI taxids without its dump, for example offline: each reference's terminal taxid is a taxon of the rank its prefix gives, and its strain taxid a strain below it. Names are the taxids, and merged and deleted taxids are not resolved. A reference labelled at genus or a higher rank is reported at that rank, and there are no common-ancestor rows above species. It does not go with `--dmp-dir`, `--skip-missing-taxa` or `--host`.
+
 ## 4. Build an Index
 
 ### 4.1 Full reference index
@@ -180,7 +211,9 @@ Gzip-compressed input is accepted. The output directory contains:
 - `taxdmp.tar.gz`: the taxonomy dump the database was built with, from `--dmp-dir` or, without it, from the managed NCBI dump (§2.1), as one archive. `metax profile` uses it when `--dmp-dir` is omitted;
 - `metax_taxonomy.tsv.gz`: a hash of the scientific name, rank and lineage of every reference taxid in that dump, against which `metax profile` checks the dump it uses (§2).
 
-**`metax_db.tsv.gz`** opens with lines starting with `#`: `#metax_db_version`, the layout of the table (below); `#mapping_index`, the index file; `#fractional`, `true` or `false`; `#reference_type`, `markers` or `mixed`, in layouts 3 and 4 only; and `#columns`, the column names. Then it has one row per indexed sequence, which is a contig, a marker gene or, in a fractional index, a sampled segment:
+A database of catalogue labels (§3.4) has neither of the last two files.
+
+**`metax_db.tsv.gz`** opens with lines starting with `#`: `#metax_db_version`, the layout of the table (below); `#mapping_index`, the index file; `#fractional`, `true` or `false`; `#taxonomy`, `labels`, in a database of catalogue labels only (§3.4); `#reference_type`, `markers` or `mixed`, in layouts 3 and 4 only; and `#columns`, the column names. Then it has one row per indexed sequence, which is a contig, a marker gene or, in a fractional index, a sampled segment:
 
 | Column | Meaning |
 | --- | --- |
@@ -272,6 +305,11 @@ Seed scheme:
 - `--strobe-start-dist-min` / `--strobe-start-dist-max`: start-to-start distance range between the two strobes. Defaults `30` and `90`.
 - `--first-strobe-only`: compatibility mode that matches only the first strobe; more sensitive but less specific than the default full-pair verification.
 
+Taxonomy:
+
+- `--dmp-dir`: the taxonomy dump of the reference taxids (§4.1).
+- `--no-taxdmp`: the taxonomy fields hold catalogue labels (§3.4); no dump is used.
+
 Resources:
 
 - `-t, --threads`: worker threads for sampling and parallel seed generation. Default `1`.
@@ -289,7 +327,7 @@ metax info -d db
 metax info -i db/metax_db.mxi
 ```
 
-`-d, --db` takes the database directory or its metadata file, and `-i, --index` a mapping index. `info -d` summarizes the database metadata, including its reference type, number of marker genomes, whether it stores its taxonomy dump and how many taxa its taxonomy record holds, and, when the `.mxi` file is present, the mapping-index header. `info -i` inspects an index directly. Neither command loads the full index into memory.
+`-d, --db` takes the database directory or its metadata file, and `-i, --index` a mapping index. `info -d` summarizes the database metadata, including its reference type, number of marker genomes, whether its taxonomy fields hold taxids or labels (`taxonomy`, with `label_taxa` for labels), whether it stores its taxonomy dump and how many taxa its taxonomy record holds, and, when the `.mxi` file is present, the mapping-index header. `info -i` inspects an index directly. Neither command loads the full index into memory.
 
 ### 4.6 Add the taxonomy dump to an existing database
 
@@ -299,7 +337,7 @@ A database built without a taxonomy dump can be given one without rebuilding the
 metax attach-taxonomy -d db --dmp-dir taxonomy
 ```
 
-Pass the dump the database was built with. Metax checks every reference taxid against it, as `metax index` does, and then adds `taxdmp.tar.gz` and `metax_taxonomy.tsv.gz` to the database (§4.1). Nothing is added when a taxid is missing, and files already in the database are never replaced.
+Pass the dump the database was built with. Metax checks every reference taxid against it, as `metax index` does, and then adds `taxdmp.tar.gz` and `metax_taxonomy.tsv.gz` to the database (§4.1). Nothing is added when a taxid is missing, and files already in the database are never replaced. A database of catalogue labels (§3.4) takes no dump.
 
 ## 5. Run Profiling
 
@@ -360,6 +398,7 @@ Options before `--` configure the profiler. Rows without a default have none or 
 | `-d, --db` | | Database directory, or its `metax_db.tsv.gz`. |
 | `--dmp-dir` | | Taxonomy dump directory (§2). |
 | `--skip-missing-taxa` | off | Skip references whose taxa the dump lacks (§2). |
+| `--no-taxdmp` | off | Profile a database of taxids without a dump (§3.4). |
 | `-i, --reads` | | Single-end or long-read file, or mate 1. |
 | `-I, --reads2` | | Mate 2; gives paired-end mode. |
 | `-o, --output` | | Output prefix. |
@@ -387,7 +426,7 @@ Options before `--` configure the profiler. Rows without a default have none or 
 | `--min-marker-genes` | `3` | Marker genes a marker genome must hit (§7.5). |
 | `--relative-identity-gap` | §7.10 | Identity gap to a deeper species of the genus. |
 | `--no-relative-identity-gap` | off | Turn the relative identity gap off. |
-| `--host` | | Host taxid (§5.6). |
+| `--host` | | Host taxid (§5.6); not with a database of catalogue labels. |
 | `--pathogen-table` | | Pathogen table for `--host` (§5.6). |
 | `-r, --resume` | off | Reuse `<prefix>.mapping.tsv.gz` when present (§5.5). |
 | `--reuse-mapping` | | Profile a saved mapping (§5.5). |
@@ -514,6 +553,8 @@ For an output prefix `sample`, Metax writes:
 - `sample.pileup.tsv`, `sample.alleles.tsv.gz`, `sample.depth.u16.gz` and `sample.depth.tsv`: the reads' base counts, with `--strain` on short reads (§6.5).
 
 With `--host`, the profile and decisions files use the prefix `sample.pathogen`.
+
+On a database of catalogue labels (§3.4), the taxid columns of these files name a taxon by its token, such as `s:SGB15091`, and names are the labels.
 
 ### 6.1 Profile
 
@@ -778,7 +819,7 @@ Both are capped at `0.95`. The basis is all input reads.
 
 **Own-evidence look.** A removed unit that covers a genome well enough but wins too small a share is examined next. If the reads it shares with a kept species alone span one of its genomes above the cutoff, it stays removed. Otherwise it is kept when the reads it won with no kept species among their candidates pass the coverage tests on one of its genomes alone. It is reported at its genus when the reads where it ties with another species for the best match alone span one of its genomes.
 
-**Prophage check.** A virus integrated in a host genome collects the reads of that region. A kept virus is removed when its own reads, those that list no kept bacterium or archaeon and no taxon labelled above species in their lineages, do not pass the coverage tests over the rest of its genome. Its reads go to the kept units in the second EM.
+**Prophage check.** A virus integrated in a host genome collects the reads of that region; viruses, bacteria and archaea are those under the NCBI domains, or under `d:Viruses`, `d:Bacteria` and `d:Archaea` in a database of catalogue labels (§3.4). A kept virus is removed when its own reads, those that list no kept bacterium or archaeon and no taxon labelled above species in their lineages, do not pass the coverage tests over the rest of its genome. Its reads go to the kept units in the second EM.
 
 **Named units first.** A kept unit labelled above species is judged the same way beside the kept, more specific units of its lineage. A species missing from the database whose genomes are labelled only at the genus covers the rest of its genome and stays; an unnamed copy of a named species is removed, and its reads go to that species.
 
@@ -818,7 +859,7 @@ A row's depth is that of its evidence genome; for a genus row, that genome comes
 
 **Limitation.** The reads of a genus missing from the database land on its closest genera. When a sister genus takes them as unique reads and passes the tests, the missing genus is reported as that sister genus. This holds for rows on marker genomes as for rows on genome references.
 
-**References labelled above species.** A genome whose most specific label is a genus, family or higher taxon belongs to a unit of that taxon, judged like a species and reported at that rank and taxid. It has no identity rules of §7.10. A row above species of the same taxon is merged with it. When the genomes of a species are only partly labelled at species, and the sample's strain is closest to a genome labelled only at the genus, its reads can be reported at the genus.
+**References labelled above species.** A genome whose most specific label is a genus, family or higher taxon belongs to a unit of that taxon, judged like a species and reported at that rank and taxid. In a database of catalogue labels the ranks and lineages are those of the labels (§3.4); a taxon whose genomes give it no ancestor has no rows above it. It has no identity rules of §7.10. A row above species of the same taxon is merged with it. When the genomes of a species are only partly labelled at species, and the sample's strain is closest to a genome labelled only at the genus, its reads can be reported at the genus.
 
 ### 7.9 Genome level (`--strain`)
 
@@ -977,4 +1018,5 @@ metax profile -d db_frac_10 -i R1.fastq.gz -I R2.fastq.gz -o sample_frac -t 32 -
 - A genus missing from the database can be reported as a close sister genus (§7.8).
 - The identity margin also reports at genus, or leaves out, a species present only as a strain that has diverged clearly from every reference of its species (§7.10).
 - The unclassified estimate counts reads failing the read-level gates, and reads of removed species that no row above species takes, as unexplained, so it errs high. For marker databases it depends on the genome sizes declared in the reference FASTA (§7.12).
+- A database of catalogue labels knows only the lineages its headers give (§3.4), and takes no host filter.
 - Windows is supported only through WSL.

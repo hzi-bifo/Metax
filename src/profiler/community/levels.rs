@@ -93,6 +93,7 @@ use crate::profiler::unclassified::{self, GenomeReads};
 use crate::profiler::{
     free_in_background, read_count_passes_minimum, ProfileRank, Profiler, ProfilerConfig,
 };
+use crate::taxonomy::Taxonomy;
 
 mod classify;
 mod consensus;
@@ -404,6 +405,7 @@ fn profile_levels(profiler: &Profiler, data: MappingData) -> Result<()> {
             &header.lines("classify", &classify::CLASSIFY_COLUMNS),
             &blocks,
             &data,
+            names.taxonomy,
         )?;
         log::info!(
             target: "PROFILER",
@@ -420,6 +422,7 @@ fn profile_levels(profiler: &Profiler, data: MappingData) -> Result<()> {
         &amounts.genome_reads,
         above.as_ref(),
         run.long_reads,
+        names.taxonomy,
     );
     let columns = if cfg.host.is_some() {
         [&PROFILE_COLUMNS[..], &HOST_COLUMNS[..]].concat()
@@ -434,6 +437,7 @@ fn profile_levels(profiler: &Profiler, data: MappingData) -> Result<()> {
         cfg,
         &profile_header.lines("profile", &columns),
         &profile_rows,
+        names.taxonomy,
     )?;
     if let Some(finals) = finals {
         let decisions_table = Decisions {
@@ -682,13 +686,14 @@ impl Run<'_> {
             rescued.len(),
             rescued.values().filter(|&&genus| genus).count()
         );
+        let domains = self.names.taxonomy.domain_taxa();
         let removed_viruses = prophage_look(
             &first,
             &taken,
             &tests,
             &mut genomes,
             (
-                |taxid| domain(self.names.lineages, taxid),
+                |taxid| domain(self.names.lineages, domains, taxid),
                 (labels, &ancestors),
             ),
             |taxid, list| evidence_of(data, policy, fragments, taxid, list),
@@ -2403,7 +2408,7 @@ fn prophage_look(
     tests: &CoverageTests,
     genomes: &mut HashMap<u32, GenomeEvidence>,
     (domain, labelled): (
-        impl Fn(u32) -> Option<u32>,
+        impl Fn(u32) -> Option<Domain>,
         (&HashMap<u32, ProfileRank>, impl Fn(u32) -> Vec<u32>),
     ),
     evidence: impl FnMut(u32, &[usize]) -> HashMap<u32, GenomeEvidence>,
@@ -2411,9 +2416,9 @@ fn prophage_look(
     let (mut viruses, mut hosts) = (HashSet::new(), HashSet::new());
     for genome in genomes.values().filter(|g| g.kept) {
         match domain(genome.taxid) {
-            Some(VIRUSES) => viruses.insert(genome.taxid),
-            Some(BACTERIA | ARCHAEA) => hosts.insert(genome.taxid),
-            _ => false,
+            Some(Domain::Viruses) => viruses.insert(genome.taxid),
+            Some(Domain::Cellular) => hosts.insert(genome.taxid),
+            None => false,
         };
     }
     if viruses.is_empty() || hosts.is_empty() {
@@ -3132,19 +3137,29 @@ fn credited_reads(
     credited
 }
 
-/// NCBI taxids of the viruses, the bacteria and the archaea.
-const VIRUSES: u32 = 10239;
-const BACTERIA: u32 = 2;
-const ARCHAEA: u32 = 2157;
+/// The domains that the prophage check tells apart.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Domain {
+    Viruses,
+    /// The bacteria and the archaea.
+    Cellular,
+}
 
-/// Which of [`VIRUSES`], [`BACTERIA`] and [`ARCHAEA`] the lineage of `taxid`
-/// reaches, if any.
-fn domain(lineages: &Lineages, taxid: u32) -> Option<u32> {
-    lineages
-        .of(taxid)
-        .iter()
-        .map(|node| node.0)
-        .find(|&id| matches!(id, VIRUSES | BACTERIA | ARCHAEA))
+/// The domain of the first of the viruses, the bacteria and the archaea
+/// (`domains`, [`Taxonomy::domain_taxa`]) that the lineage of `taxid` reaches,
+/// if any.
+fn domain(lineages: &Lineages, domains: [Option<u32>; 3], taxid: u32) -> Option<Domain> {
+    let [viruses, bacteria, archaea] = domains;
+    lineages.of(taxid).iter().find_map(|node| {
+        let id = Some(node.0);
+        if id == viruses {
+            Some(Domain::Viruses)
+        } else if id == bacteria || id == archaea {
+            Some(Domain::Cellular)
+        } else {
+            None
+        }
+    })
 }
 
 /// Add the rows above species (`rows`, by taxon) to `blocks`: a species
@@ -3300,6 +3315,7 @@ fn estimate_unclassified(
     marker_genome_reads: &HashMap<u32, GenomeReads>,
     above: Option<&higher::HigherLevels>,
     long_reads: bool,
+    taxonomy: &Taxonomy,
 ) -> Option<unclassified::UnclassifiedEstimate> {
     data.unclassified_species.as_ref().map(|species| {
         // Long reads differ in length and in the genes each covers, so
@@ -3328,12 +3344,14 @@ fn estimate_unclassified(
             Err(taxid) => match above.and_then(|found| found.row(taxid)) {
                 Some(row) => log::warn!(
                     target: "PROFILER",
-                    "Unclassified estimate unavailable: the {} row {taxid} rests on a marker genome that declares no genome size, cannot hold a read of this length, or has no resolved long read.",
-                    row.rank.as_str()
+                    "Unclassified estimate unavailable: the {} row {} rests on a marker genome that declares no genome size, cannot hold a read of this length, or has no resolved long read.",
+                    row.rank.as_str(),
+                    taxonomy.key(taxid)
                 ),
                 None => log::warn!(
                     target: "PROFILER",
-                    "Unclassified estimate unavailable: species {taxid} is represented by marker genes that declare no genome size, cannot hold a read of this length, or have no resolved long read."
+                    "Unclassified estimate unavailable: species {} is represented by marker genes that declare no genome size, cannot hold a read of this length, or have no resolved long read.",
+                    taxonomy.key(taxid)
                 ),
             },
         }
@@ -3354,7 +3372,12 @@ fn profile_prefix(cfg: &ProfilerConfig) -> String {
 }
 
 /// Write `<prefix>.profile.txt`: the `header` text, then the rows.
-fn write_profile(cfg: &ProfilerConfig, header: &str, rows: &[ProfileRow]) -> Result<()> {
+fn write_profile(
+    cfg: &ProfilerConfig,
+    header: &str,
+    rows: &[ProfileRow],
+    taxonomy: &Taxonomy,
+) -> Result<()> {
     let mut file = File::create(format!("{}.profile.txt", profile_prefix(cfg)))?;
     file.write_all(header.as_bytes())?;
     let mut profile_writer = WriterBuilder::new()
@@ -3362,7 +3385,7 @@ fn write_profile(cfg: &ProfilerConfig, header: &str, rows: &[ProfileRow]) -> Res
         .delimiter(b'\t')
         .from_writer(file);
     for row in rows {
-        row.write(&mut profile_writer)?;
+        row.write(&mut profile_writer, taxonomy)?;
     }
     profile_writer.flush()?;
     Ok(())
@@ -3789,9 +3812,12 @@ mod tests {
             .has_headers(false)
             .delimiter(b'\t')
             .from_writer(Vec::new());
-        row("Known", (0.99, 0.995)).write(&mut writer).unwrap();
+        let taxonomy = Taxonomy::of_reference_taxa([]);
+        row("Known", (0.99, 0.995))
+            .write(&mut writer, &taxonomy)
+            .unwrap();
         row("Unknown", (f64::NAN, f64::NAN))
-            .write(&mut writer)
+            .write(&mut writer, &taxonomy)
             .unwrap();
         let text = String::from_utf8(writer.into_inner().unwrap()).unwrap();
         let lines = text.lines().collect::<Vec<_>>();
@@ -4002,9 +4028,9 @@ mod tests {
                 &mut genomes,
                 (
                     |taxid| match taxid {
-                        1 => Some(BACTERIA),
+                        1 => Some(Domain::Cellular),
                         2 => None,
-                        _ => Some(VIRUSES),
+                        _ => Some(Domain::Viruses),
                     },
                     (&HashMap::new(), |_| Vec::new()),
                 ),

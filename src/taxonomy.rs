@@ -1,4 +1,6 @@
 mod dump;
+pub mod field;
+pub mod labels;
 mod record;
 
 use anyhow::{bail, Context, Result};
@@ -7,9 +9,11 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub use dump::TaxonomySource;
 pub(crate) use dump::{pack_dump, DATABASE_TAXDMP_ARCHIVE, DATABASE_TAXDMP_DIR};
+pub use labels::{LabelTaxa, TaxonKey};
 pub use record::{DumpProvenance, TaxonomyRecord, TAXONOMY_RECORD_FILE};
 
 #[derive(Clone, Debug)]
@@ -22,7 +26,12 @@ pub struct Taxonomy {
     merged: HashMap<u32, u32>,
     // deleted tax_ids to suppress
     del_nodes: HashSet<u32>,
+    /// The taxa of a label database, whose numbers stand for labels.
+    labels: Option<Arc<LabelTaxa>>,
 }
+
+/// NCBI taxids of the viruses, the bacteria and the archaea.
+const NCBI_DOMAINS: [u32; 3] = [10239, 2, 2157];
 
 impl Taxonomy {
     /// Locate the taxonomy dump: `dmp_dir` when given, else the dump stored
@@ -108,6 +117,7 @@ impl Taxonomy {
             names: names.expect("checked above"),
             merged: merged.expect("checked above"),
             del_nodes: del_nodes.expect("checked above"),
+            labels: None,
         };
         taxonomy.validate()?;
         Ok(taxonomy)
@@ -134,9 +144,77 @@ impl Taxonomy {
             names: names_iter,
             merged: merged_iter,
             del_nodes,
+            labels: None,
         };
         taxonomy.validate()?;
         Ok(taxonomy)
+    }
+
+    /// The taxonomy of a label database: each taxon named by its label and ranked by its prefix,
+    /// under its parent; the taxa without one under a root.
+    pub fn from_labels(labels: Arc<LabelTaxa>) -> Self {
+        let mut nodes = HashMap::with_capacity(labels.len() + 1);
+        let mut names = HashMap::with_capacity(labels.len() + 1);
+        nodes.insert(labels::ROOT_ID, (labels::ROOT_ID, "no rank".to_string()));
+        names.insert(labels::ROOT_ID, "root".to_string());
+        for (id, parent, rank, label) in labels.nodes() {
+            nodes.insert(id, (parent, rank.to_string()));
+            names.insert(id, label.to_string());
+        }
+        Self {
+            nodes,
+            names,
+            merged: HashMap::new(),
+            del_nodes: HashSet::new(),
+            labels: Some(labels),
+        }
+    }
+
+    /// A taxonomy of the taxa that reference taxonomy fields name, without a dump: each
+    /// terminal taxid ranked by its prefix and each strain taxid under its species, named by
+    /// their numbers, with no lineage above them.
+    pub fn of_reference_taxa(taxa: impl IntoIterator<Item = field::FieldTaxids>) -> Self {
+        let mut nodes = HashMap::new();
+        for taxa in taxa {
+            let rank = field::rank_name(taxa.terminal_prefix).expect("a parsed prefix");
+            nodes.insert(taxa.terminal, (taxa.terminal, rank.to_string()));
+            if let Some(strain) = taxa.strain {
+                nodes.insert(strain, (taxa.terminal, "strain".to_string()));
+            }
+        }
+        let names = nodes
+            .keys()
+            .map(|&taxid| (taxid, taxid.to_string()))
+            .collect();
+        Self {
+            nodes,
+            names,
+            merged: HashMap::new(),
+            del_nodes: HashSet::new(),
+            labels: None,
+        }
+    }
+
+    /// The taxa of the label database this taxonomy was built from.
+    pub fn labels(&self) -> Option<&LabelTaxa> {
+        self.labels.as_deref()
+    }
+
+    /// Taxon `taxid` as the outputs write it ([`TaxonKey`]).
+    pub fn key(&self, taxid: u32) -> TaxonKey<'_> {
+        TaxonKey {
+            taxid,
+            labels: self.labels(),
+        }
+    }
+
+    /// The taxa of the viruses, the bacteria and the archaea: NCBI taxids, or the domains
+    /// `d:Viruses`, `d:Bacteria` and `d:Archaea` of a label taxonomy.
+    pub fn domain_taxa(&self) -> [Option<u32>; 3] {
+        match self.labels() {
+            None => NCBI_DOMAINS.map(Some),
+            Some(labels) => ["Viruses", "Bacteria", "Archaea"].map(|label| labels.id('d', label)),
+        }
     }
 
     fn validate(&self) -> Result<()> {
@@ -257,6 +335,7 @@ impl Taxonomy {
             names,
             merged,
             del_nodes,
+            labels: None,
         }
     }
 }

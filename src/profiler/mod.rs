@@ -30,6 +30,7 @@ use crate::db::{DatabaseMetadata, ReferenceType};
 use crate::mapper::tsv::{MetamMappingReceiver, SharedMetamProfile};
 use crate::progress::ProgressOptions;
 use crate::sequencer::Sequencer;
+use crate::taxonomy::field::FieldTaxids;
 use crate::taxonomy::Taxonomy;
 
 pub(crate) mod community;
@@ -61,6 +62,7 @@ pub(crate) enum ProfileRank {
     Class,
     Phylum,
     Kingdom,
+    Domain,
 }
 
 impl ProfileRank {
@@ -73,6 +75,7 @@ impl ProfileRank {
             'c' => Some(Self::Class),
             'p' => Some(Self::Phylum),
             'k' => Some(Self::Kingdom),
+            'd' => Some(Self::Domain),
             _ => None,
         }
     }
@@ -86,6 +89,7 @@ impl ProfileRank {
             Self::Class => "class",
             Self::Phylum => "phylum",
             Self::Kingdom => "kingdom",
+            Self::Domain => "domain",
         }
     }
 
@@ -98,6 +102,7 @@ impl ProfileRank {
             "class" => Some(Self::Class),
             "phylum" => Some(Self::Phylum),
             "kingdom" | "superkingdom" => Some(Self::Kingdom),
+            "domain" => Some(Self::Domain),
             _ => None,
         }
     }
@@ -110,63 +115,22 @@ pub(crate) struct ReferenceTaxonomy {
     pub profile_rank: ProfileRank,
 }
 
-pub(crate) fn parse_reference_taxonomy(value: &str) -> Result<ReferenceTaxonomy> {
-    let mut primary_taxid = None;
-    let mut by_rank: HashMap<char, u32> = HashMap::new();
-    for token in value.split(';') {
-        let Some((prefix, taxid)) = token.split_once(':') else {
-            anyhow::bail!("taxonomy token '{}' is missing ':'", token);
-        };
-        let mut chars = prefix.chars();
-        let Some(rank) = chars.next() else {
-            anyhow::bail!("empty taxonomy prefix in '{}'", token);
-        };
-        if chars.next().is_some() {
-            anyhow::bail!("unsupported taxonomy prefix '{}' in '{}'", prefix, value);
-        }
-        if !matches!(rank, 't' | 's' | 'g' | 'f' | 'o' | 'c' | 'p' | 'k') {
-            anyhow::bail!("unsupported taxonomy prefix '{}' in '{}'", prefix, value);
-        }
-        let taxid = taxid
-            .parse::<u32>()
-            .with_context(|| format!("invalid taxid '{}' in taxonomy '{}'", taxid, value))?;
-        if taxid == 0 {
-            anyhow::bail!("taxid must be greater than zero in taxonomy '{}'", value);
-        }
-        if by_rank.insert(rank, taxid).is_some() {
-            anyhow::bail!("duplicate taxonomy prefix '{}' in '{}'", rank, value);
-        }
-        if rank == 't' {
-            primary_taxid = Some(taxid);
+impl ReferenceTaxonomy {
+    /// The taxonomy that the field `value` of a reference in `db` declares.
+    pub(crate) fn of_field(db: &DatabaseMetadata, value: &str) -> Result<Self> {
+        Ok(db.field_taxids(value)?.into())
+    }
+}
+
+impl From<FieldTaxids> for ReferenceTaxonomy {
+    fn from(taxa: FieldTaxids) -> Self {
+        Self {
+            primary_taxid: taxa.strain,
+            profile_taxid: taxa.terminal,
+            profile_rank: ProfileRank::from_prefix(taxa.terminal_prefix)
+                .expect("a terminal prefix is a profile rank"),
         }
     }
-    if primary_taxid.is_some() && !by_rank.contains_key(&'s') {
-        anyhow::bail!(
-            "taxonomy '{}' has t:<strain_taxid> but no s:<species_taxid>",
-            value
-        );
-    }
-    let (profile_rank, profile_taxid) = if let Some(species) = by_rank.get(&'s') {
-        (ProfileRank::Species, *species)
-    } else {
-        ['g', 'f', 'o', 'c', 'p', 'k']
-            .iter()
-            .find_map(|rank| {
-                by_rank.get(rank).copied().map(|taxid| {
-                    (
-                        ProfileRank::from_prefix(*rank)
-                            .expect("supported profile-rank prefix must have an enum value"),
-                        taxid,
-                    )
-                })
-            })
-            .ok_or_else(|| anyhow::anyhow!("taxonomy '{}' contains no supported taxid", value))?
-    };
-    Ok(ReferenceTaxonomy {
-        primary_taxid,
-        profile_taxid,
-        profile_rank,
-    })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1034,11 +998,16 @@ impl Profiler {
 #[cfg(test)]
 mod reference_taxonomy_tests {
     use super::{
-        parse_reference_taxonomy, taxonomy_adjustment_description, ProfileRank, ReferenceTaxonomy,
-        ReferenceTaxonomyResolver, UnresolvedReferences,
+        taxonomy_adjustment_description, ProfileRank, ReferenceTaxonomy, ReferenceTaxonomyResolver,
+        UnresolvedReferences,
     };
+    use crate::taxonomy::field::FieldTaxids;
     use crate::taxonomy::Taxonomy;
     use std::collections::{HashMap, HashSet};
+
+    fn parse_reference_taxonomy(field: &str) -> anyhow::Result<ReferenceTaxonomy> {
+        Ok(FieldTaxids::parse(field)?.into())
+    }
 
     fn current_taxonomy() -> Taxonomy {
         Taxonomy::from_parts(
@@ -1105,6 +1074,7 @@ mod reference_taxonomy_tests {
             ("c:600", 600, ProfileRank::Class),
             ("p:700", 700, ProfileRank::Phylum),
             ("k:2", 2, ProfileRank::Kingdom),
+            ("d:2", 2, ProfileRank::Domain),
         ] {
             let taxonomy = parse_reference_taxonomy(field).unwrap();
             assert_eq!(taxonomy.primary_taxid, None);
@@ -1328,6 +1298,7 @@ mod chunk_basis_tests {
                 metam_index: PathBuf::from("metax_db.mxi"),
                 references: types.iter().copied().map(reference).collect(),
                 is_fractional,
+                labels: None,
             }))
         };
         let mut cfg = ProfilerConfig::for_tests();

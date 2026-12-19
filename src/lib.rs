@@ -10,7 +10,7 @@ pub mod taxonomy;
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use mapper::{
     existing_mapping_output, is_mapping_consumer_closed, Mapper, MappingOutput, MappingProgressLog,
     StreamingStructuredMappingOutput,
@@ -19,7 +19,7 @@ use profiler::{Host, Profiler, ProfilerConfig};
 use taxonomy::{Taxonomy, TaxonomyRecord};
 
 use crate::db::{
-    build_database, genome_species_next_to_markers, DatabaseMetadata, MetamIndexOptions,
+    build_database, genome_species_next_to_markers, DatabaseMetadata, IndexTaxa, MetamIndexOptions,
     ReferenceTypes,
 };
 use crate::logging::init_logging;
@@ -83,6 +83,8 @@ pub struct AppConfig {
     pub dmp_dir: Option<String>,
     /// Profile with a taxonomy dump that lacks database taxids.
     pub skip_missing_taxa: bool,
+    /// Profile without a taxonomy dump (`--no-taxdmp`).
+    pub no_taxdmp: bool,
     // Input reads (comma-separated for paired-end).
     pub input_sequences: Option<String>,
     pub outprefix: String,
@@ -262,40 +264,63 @@ impl MetaxApp {
             log::info!(target: "MAIN", "Command:\n{}", main_command);
         }
         // Resolve or install the taxonomy dump before starting an expensive
-        // mapping run.
+        // mapping run. A database of labels, and `--no-taxdmp`, take none.
         let database = self
             .config
             .db
             .as_deref()
             .map(|db| crate::db::database_directory(Path::new(db)))
             .transpose()?;
-        let taxonomy_source =
-            Taxonomy::prepare_dmp(self.config.dmp_dir.as_deref(), database.as_deref())?;
-        let taxonomy_record = database
+        let labelled = database
             .as_deref()
-            .map(TaxonomyRecord::load_from_database)
+            .map(crate::db::names_taxa_by_labels)
             .transpose()?
-            .flatten();
-        let check_taxonomy = |taxonomy: &Taxonomy| {
+            .unwrap_or(false);
+        if labelled && self.config.dmp_dir.is_some() {
+            bail!("the database names its taxa by labels (built with --no-taxdmp) and takes no taxonomy dump (--dmp-dir)");
+        }
+        if labelled && self.config.host.is_some() {
+            bail!("--host needs a database of NCBI taxids; this one names its taxa by labels (built with --no-taxdmp)");
+        }
+        let taxonomy_source = (!labelled && !self.config.no_taxdmp)
+            .then(|| Taxonomy::prepare_dmp(self.config.dmp_dir.as_deref(), database.as_deref()))
+            .transpose()?;
+        let taxonomy_record = match &taxonomy_source {
+            Some(_) => database
+                .as_deref()
+                .map(TaxonomyRecord::load_from_database)
+                .transpose()?
+                .flatten(),
+            None => None,
+        };
+        let check_taxonomy = |taxonomy: &Taxonomy, source: &taxonomy::TaxonomySource| {
             taxonomy_record.as_ref().map_or(Ok(()), |record| {
-                record.check(
-                    taxonomy,
-                    taxonomy_source.path(),
-                    self.config.skip_missing_taxa,
-                )
+                record.check(taxonomy, source.path(), self.config.skip_missing_taxa)
             })
         };
-        // Another dump than the database's own is checked now, so that a wrong
-        // one fails before mapping; the database's own dump is checked when it
-        // is loaded for profiling.
-        if !taxonomy_source.is_database_dump() {
-            check_taxonomy(&taxonomy_source.load()?)?;
-        }
-        if database.is_some() && taxonomy_record.is_none() {
-            log::info!(
+        match &taxonomy_source {
+            // Another dump than the database's own is checked now, so that a
+            // wrong one fails before mapping; the database's own dump is
+            // checked when it is loaded for profiling.
+            Some(source) => {
+                if !source.is_database_dump() {
+                    check_taxonomy(&source.load()?, source)?;
+                }
+                if database.is_some() && taxonomy_record.is_none() {
+                    log::info!(
+                        target: "TAXONOMY",
+                        "The database has no taxonomy record; the taxonomy dump is not checked against it."
+                    );
+                }
+            }
+            None if labelled => log::info!(
                 target: "TAXONOMY",
-                "The database has no taxonomy record; the taxonomy dump is not checked against it."
-            );
+                "The database names its taxa by labels: the taxonomy comes from their lineages."
+            ),
+            None => log::info!(
+                target: "TAXONOMY",
+                "No taxonomy dump (--no-taxdmp): each reference's taxa as the database names them, without common-ancestor rows above species."
+            ),
         }
         // Resolve read-level profiler gates before mapping so saved mapping
         // metadata records the exact values used by this run. Resume/reuse
@@ -308,15 +333,18 @@ impl MetaxApp {
         // many), and checked after.
         let (prepared_mapping, taxonomy) = std::thread::scope(|scope| {
             let loading = taxonomy_source
-                .is_database_dump()
-                .then(|| scope.spawn(|| taxonomy_source.load()));
+                .as_ref()
+                .filter(|source| source.is_database_dump())
+                .map(|source| scope.spawn(|| source.load()));
             let prepared_mapping =
                 self.prepare_mapping(thresholds.mapping_metadata(self.config.genome_level));
             let taxonomy = match loading {
-                Some(loading) => loading
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-                None => taxonomy_source.load(),
+                Some(loading) => Some(
+                    loading
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                ),
+                None => taxonomy_source.as_ref().map(|source| source.load()),
             };
             (prepared_mapping, taxonomy)
         });
@@ -333,11 +361,20 @@ impl MetaxApp {
                 self.config.sequencer
             );
         }
-        let taxonomy = taxonomy?;
-        if taxonomy_source.is_database_dump() {
-            check_taxonomy(&taxonomy)?;
+        let taxonomy = taxonomy.transpose()?;
+        if let (Some(taxonomy), Some(source)) = (&taxonomy, &taxonomy_source) {
+            if source.is_database_dump() {
+                check_taxonomy(taxonomy, source)?;
+            }
         }
         let profiler_config = self.build_profiler_config(&prepared_mapping, thresholds)?;
+        let taxonomy =
+            match taxonomy {
+                Some(taxonomy) => taxonomy,
+                None => taxonomy_without_dump(profiler_config.db_metadata.as_deref().ok_or_else(
+                    || anyhow!("profiling without a taxonomy dump needs the database"),
+                )?)?,
+            };
         let profiler = Profiler::new(profiler_config, taxonomy);
         match prepared_mapping {
             PreparedMapping::MetamStream {
@@ -626,6 +663,7 @@ impl MetaxApp {
         let bool_params = [
             (self.config.resume, "-r"),
             (self.config.genome_level, "--strain"),
+            (self.config.no_taxdmp, "--no-taxdmp"),
             (self.config.save_decisions, "--save-decisions"),
             (self.config.save_classifications, "--save-classification"),
             (self.config.by_aligned, "--by-mapped"),
@@ -1017,6 +1055,7 @@ impl MetaxApp {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_index(
     fasta: &str,
     outdir: &str,
@@ -1029,10 +1068,13 @@ pub fn build_index(
     reference_types: ReferenceTypes,
     metam_options: MetamIndexOptions,
     dmp_dir: Option<&str>,
+    no_taxdmp: bool,
 ) -> Result<()> {
     // The explicit dump, else the managed NCBI dump, is stored with the
-    // database.
-    let taxonomy = taxonomy::TaxonomySource::prepare(dmp_dir, None)?;
+    // database; a FASTA of labels takes none.
+    let taxonomy = (!no_taxdmp)
+        .then(|| taxonomy::TaxonomySource::prepare(dmp_dir, None))
+        .transpose()?;
     let params = subsample.map(|fraction| crate::db::SubsampleParams {
         fraction,
         seed,
@@ -1047,9 +1089,38 @@ pub fn build_index(
         compress_subsampled,
         &reference_types,
         &metam_options,
-        Some(&taxonomy),
+        match &taxonomy {
+            Some(source) => IndexTaxa::Taxids(Some(source)),
+            None => IndexTaxa::Labels,
+        },
     )?;
     Ok(())
+}
+
+/// The taxonomy of a database profiled without a dump: the label taxonomy of a
+/// database of labels, else the taxa that the reference fields name, without
+/// lineages.
+fn taxonomy_without_dump(db: &DatabaseMetadata) -> Result<Taxonomy> {
+    if let Some(labels) = &db.labels {
+        return Ok(Taxonomy::from_labels(Arc::clone(labels)));
+    }
+    let mut taxa = Vec::new();
+    let mut previous: Option<&str> = None;
+    for reference in &db.references {
+        if previous != Some(&*reference.taxonomy_field) {
+            taxa.push(
+                db.field_taxids(&reference.taxonomy_field)
+                    .with_context(|| {
+                        format!(
+                            "invalid taxonomy metadata for reference '{}'",
+                            reference.name
+                        )
+                    })?,
+            );
+            previous = Some(&reference.taxonomy_field);
+        }
+    }
+    Ok(Taxonomy::of_reference_taxa(taxa))
 }
 
 /// Store the taxonomy dump in `dmp_dir` with a database built without one.
@@ -1066,12 +1137,20 @@ pub fn report_genera_with_both_types(database: &Path) -> Result<()> {
     if metadata.uniform_reference_type().is_some() {
         return Ok(());
     }
-    let directory = crate::db::database_directory(database)?;
-    let taxonomy = taxonomy::TaxonomySource::prepare(None, Some(&directory))?.load()?;
+    let taxonomy = match &metadata.labels {
+        Some(labels) => Taxonomy::from_labels(Arc::clone(labels)),
+        None => {
+            let directory = crate::db::database_directory(database)?;
+            taxonomy::TaxonomySource::prepare(None, Some(&directory))?.load()?
+        }
+    };
     let species = metadata
         .references
         .iter()
-        .map(|reference| Ok((reference.reference_type, reference.profile_taxid()?)))
+        .map(|reference| {
+            let taxa = metadata.field_taxids(&reference.taxonomy_field)?;
+            Ok((reference.reference_type, taxa.terminal))
+        })
         .collect::<Result<Vec<_>>>()?;
     let genera = genome_species_next_to_markers(species, |taxid| {
         taxonomy
@@ -1115,6 +1194,7 @@ mod tests {
             db: None,
             dmp_dir: None,
             skip_missing_taxa: false,
+            no_taxdmp: false,
             input_sequences: None,
             outprefix: "test".to_string(),
             threads: 1,

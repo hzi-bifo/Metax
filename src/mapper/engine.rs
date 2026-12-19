@@ -40,7 +40,7 @@ use crate::mapper::tsv::{
     MappingProfilerMetadata, MetamMapping, MetamMappingBatch, MetamMappingReceiver, MetamProfile,
     SharedMetamProfile,
 };
-use crate::profiler::{parse_reference_taxonomy, ProfileMode};
+use crate::profiler::ProfileMode;
 use crate::progress::{self, ProgressOptions};
 use crate::sequencer::Sequencer;
 
@@ -1412,16 +1412,17 @@ fn reference_candidate_groups(
         let group = match previous {
             Some((field, group)) if field == &*reference.taxonomy_field => group,
             _ => {
-                let taxonomy =
-                    parse_reference_taxonomy(&reference.taxonomy_field).with_context(|| {
+                let taxa = database
+                    .field_taxids(&reference.taxonomy_field)
+                    .with_context(|| {
                         format!(
                             "invalid taxonomy metadata for reference '{}' while preparing mapper candidates",
                             reference.name
                         )
                     })?;
                 let group = ReferenceCandidateGroups::new(
-                    taxonomy.profile_taxid,
-                    taxonomy.primary_taxid.unwrap_or(taxonomy.profile_taxid),
+                    taxa.terminal,
+                    taxa.strain.unwrap_or(taxa.terminal),
                 );
                 previous = Some((&*reference.taxonomy_field, group));
                 group
@@ -4149,6 +4150,7 @@ mod tests {
                 reference("c1", "C", "t:83333;s:562"),
             ],
             is_fractional: false,
+            labels: None,
         };
         let community = reference_candidate_groups(&database, false).unwrap();
         assert!(community[..3]
@@ -4182,6 +4184,7 @@ mod tests {
                 reference("gene", ReferenceType::Markers),
             ],
             is_fractional,
+            labels: None,
         };
         use ReferenceKind::{Genome, MarkerGene, Segment};
         assert_eq!(reference_kinds(&mixed(false)), [Genome, MarkerGene]);

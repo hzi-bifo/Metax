@@ -60,6 +60,8 @@ where `taxonomy` lists the lowest known ranks as `prefix:taxid` pairs separated 
 metax index references.fa -o database --dmp-dir taxonomy -t 20
 ```
 
+A catalogue of genome bins without NCBI taxids writes labels in place of the taxids, for example `d:Bacteria;f:FGB1234;g:GGB9602;s:SGB15091`, and is indexed with `--no-taxdmp` in place of `--dmp-dir`; see [catalogues without NCBI taxids](MANUAL.md#34-catalogues-without-ncbi-taxids).
+
 The manual describes [fractional indexes](MANUAL.md#42-fractional-index), which index a share of each large genome, and [marker-gene and mixed databases](MANUAL.md#43-marker-gene-and-mixed-databases).
 
 ## Run profiling

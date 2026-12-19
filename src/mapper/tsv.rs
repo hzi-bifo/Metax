@@ -1363,6 +1363,7 @@ mod tests {
                 declared_genome_size: None,
             }],
             is_fractional: fractional,
+            labels: None,
         }
     }
 

@@ -7,6 +7,8 @@ use csv::Writer;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 
+use crate::taxonomy::Taxonomy;
+
 /// Optional host/pathogen annotation columns appended to a profile row.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ProfileAnnotations {
@@ -115,12 +117,17 @@ impl ProfileRow {
         self.depth += other.depth;
     }
 
-    pub(crate) fn write<W: Write>(&self, writer: &mut Writer<W>) -> csv::Result<()> {
+    /// Write the row; `taxonomy` gives the taxid column ([`Taxonomy::key`]).
+    pub(crate) fn write<W: Write>(
+        &self,
+        writer: &mut Writer<W>,
+        taxonomy: &Taxonomy,
+    ) -> csv::Result<()> {
         let mut fields = Vec::with_capacity(
             PROFILE_COLUMNS.len() + self.annotations.as_ref().map_or(0, |_| HOST_COLUMNS.len()),
         );
         fields.push(self.taxname.clone());
-        fields.push(self.taxid.to_string());
+        fields.push(taxonomy.key(self.taxid).to_string());
         fields.push(self.rank.clone());
         fields.push(format_five(self.reads));
         fields.push(format_five(self.depth));
@@ -177,7 +184,18 @@ fn format_known(value: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{BestFitReport, ProfileAnnotations, ProfileRow, HOST_COLUMNS, PROFILE_COLUMNS};
+    use crate::taxonomy::Taxonomy;
+    use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
+
+    fn taxonomy() -> Taxonomy {
+        Taxonomy::from_parts(
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashSet::new(),
+        )
+    }
 
     fn row() -> ProfileRow {
         ProfileRow {
@@ -217,7 +235,7 @@ mod tests {
             .has_headers(false)
             .delimiter(b'\t')
             .from_writer(Vec::new());
-        row.write(&mut writer).unwrap();
+        row.write(&mut writer, &taxonomy()).unwrap();
         let bytes = writer.into_inner().unwrap();
         let text = String::from_utf8(bytes).unwrap();
         let fields = text.trim_end().split('\t').collect::<Vec<_>>();
@@ -234,7 +252,7 @@ mod tests {
                 .has_headers(false)
                 .delimiter(b'\t')
                 .from_writer(Vec::new());
-            row.write(&mut writer).unwrap();
+            row.write(&mut writer, &taxonomy()).unwrap();
             let text = String::from_utf8(writer.into_inner().unwrap()).unwrap();
             text.trim_end()
                 .split('\t')
@@ -274,7 +292,7 @@ mod tests {
             .has_headers(false)
             .delimiter(b'\t')
             .from_writer(Vec::new());
-        row.write(&mut writer).unwrap();
+        row.write(&mut writer, &taxonomy()).unwrap();
         let text = String::from_utf8(writer.into_inner().unwrap()).unwrap();
         assert_eq!(text.trim_end().split('\t').nth(8), Some("1.000000e-5"));
     }

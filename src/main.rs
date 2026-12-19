@@ -178,7 +178,7 @@ struct ProfileArgs {
         alias = "taxonomy-dir",
         value_name = "DIR",
         help_heading = "Input and output",
-        help = "Directory containing the taxonomy dump files (nodes.dmp, names.dmp, merged.dmp, delnodes.dmp; plain or gzipped). If omitted, Metax uses the dump stored with the database (DB/taxdmp, or DB/taxdmp.tar.gz read without unpacking), and otherwise ~/.metax/taxdmp, where it downloads a validated NCBI dump when needed."
+        help = "Directory containing the taxonomy dump files (nodes.dmp, names.dmp, merged.dmp, delnodes.dmp; plain or gzipped). If omitted, Metax uses the dump stored with the database (DB/taxdmp, or DB/taxdmp.tar.gz read without unpacking), and otherwise ~/.metax/taxdmp, where it downloads a validated NCBI dump when needed. A database built with 'metax index --no-taxdmp' takes no dump."
     )]
     dmp_dir: Option<String>,
 
@@ -188,6 +188,14 @@ struct ProfileArgs {
         help = "Profile even when database taxa are missing from the taxonomy dump: skip the references whose taxa it lacks, so reads that map only to them stay unassigned. By default such a dump stops the run before mapping. Database taxa that the dump merged or gave another name, rank or lineage, as in a newer NCBI dump, only give a warning."
     )]
     skip_missing_taxa: bool,
+
+    #[arg(
+        long = "no-taxdmp",
+        conflicts_with_all = ["dmp_dir", "skip_missing_taxa", "host"],
+        help_heading = "Input and output",
+        help = "Profile a database of NCBI taxids without a taxonomy dump, offline: each reference's terminal taxid is a taxon of the rank its prefix gives, and its strain taxid a strain of it; merged and deleted taxids are not resolved, names are the taxids; a reference labelled at genus or a higher rank is reported at that rank, and there are no common-ancestor rows above species. A database built with 'metax index --no-taxdmp' needs no dump and no option."
+    )]
+    no_taxdmp: bool,
 
     #[arg(
         short = 'i',
@@ -462,7 +470,7 @@ struct ProfileArgs {
         long = "host",
         value_name = "TAXID",
         help_heading = "Pathogen-focused analysis",
-        help = "Host taxid; needs --pathogen-table. A taxon the table lists for this host, or for a host below it in the taxonomy, is kept and annotated; a taxon listed for other hosts only is dropped; a taxon not listed, or listed without a known host (an empty or unknown host field), is kept and annotated unknown. A strain row whose taxid has no entry with a known host follows its species. Turns off the low-map rule (--low-map-rate-threshold) and appends three columns to the profile."
+        help = "Host taxid; needs --pathogen-table and a database of NCBI taxids with its taxonomy dump. A taxon the table lists for this host, or for a host below it in the taxonomy, is kept and annotated; a taxon listed for other hosts only is dropped; a taxon not listed, or listed without a known host (an empty or unknown host field), is kept and annotated unknown. A strain row whose taxid has no entry with a known host follows its species. Turns off the low-map rule (--low-map-rate-threshold) and appends three columns to the profile."
     )]
     host: Option<String>,
 
@@ -667,7 +675,7 @@ struct ProfileArgs {
 struct IndexArgs {
     #[arg(
         value_name = "REFERENCE_FASTA",
-        help = "Reference FASTA to index. Headers: genome|contig|taxonomy[|genome_size]. Gzip input is supported."
+        help = "Reference FASTA to index. Headers: genome|contig|taxonomy[|genome_size], the taxonomy as rank:taxid tokens separated by ';' (rank:label with --no-taxdmp). Gzip input is supported."
     )]
     fasta: String,
 
@@ -707,6 +715,14 @@ struct IndexArgs {
         help = "Directory with the taxonomy dump of the reference taxids (nodes.dmp, names.dmp, merged.dmp, delnodes.dmp; plain or gzipped). Every reference taxid must be in it. The dump is stored in the database as DB/taxdmp.tar.gz, with a record of the reference taxa. If omitted, Metax uses ~/.metax/taxdmp and downloads a validated NCBI dump there when needed."
     )]
     dmp_dir: Option<String>,
+
+    #[arg(
+        long = "no-taxdmp",
+        conflicts_with = "dmp_dir",
+        help_heading = "Input and output",
+        help = "Index a catalogue whose taxonomy fields hold labels in place of NCBI taxids, such as species-level genome bins: rank:label tokens, written from the highest rank down, e.g. d:Bacteria;p:Firmicutes;f:FGB1234;g:GGB9602;s:SGB15091, or s:SGB15091 alone. No taxonomy dump is read, looked up or downloaded. A label holds only letters, digits, '_', '.' and '-'; a taxon is its rank and label, has one lineage over all genomes, and ranks may be left out. Problems stop the index and are listed in OUTPUT.label_problems.tsv. Profiling the database needs no option."
+    )]
+    no_taxdmp: bool,
 
     #[arg(
         short = 't',
@@ -1133,6 +1149,7 @@ impl TryFrom<ProfileArgs> for AppConfig {
             db: args.db,
             dmp_dir: args.dmp_dir,
             skip_missing_taxa: args.skip_missing_taxa,
+            no_taxdmp: args.no_taxdmp,
             input_sequences,
             outprefix,
             threads: args.threads,
@@ -1257,6 +1274,7 @@ fn main() -> Result<()> {
                     progress_interval: args.progress_interval,
                 },
                 args.dmp_dir.as_deref(),
+                args.no_taxdmp,
             )?;
             if mixed_types_possible {
                 report_genera_with_both_types(Path::new(&args.outdir))?;
@@ -1301,6 +1319,7 @@ mod tests {
                 declared_genome_size: None,
             }],
             is_fractional: false,
+            labels: None,
         };
         write_mapping_run_metadata(
             file.as_file_mut(),
@@ -1533,6 +1552,28 @@ mod tests {
         assert!(error(&["--host", "human", "--pathogen-table", "t.tsv"]).contains("NCBI taxid"));
         assert!(config(&["--host", "9606", "--pathogen-table", "t.tsv"]).is_ok());
         assert!(config(&[]).is_ok());
+    }
+
+    #[test]
+    fn no_taxdmp_takes_no_dump_and_no_host() {
+        let parses = |argv: &[&str]| Cli::try_parse_from(argv).is_ok();
+        let profile = ["metax", "profile", "-d", "db", "-o", "out", "-i", "r1.fq"];
+        let with = |extra: &[&'static str]| -> Vec<&'static str> { [&profile[..], extra].concat() };
+        assert!(parses(&with(&["--no-taxdmp"])));
+        assert!(!parses(&with(&["--no-taxdmp", "--dmp-dir", "taxonomy"])));
+        assert!(!parses(&with(&["--no-taxdmp", "--skip-missing-taxa"])));
+        assert!(!parses(&with(&[
+            "--no-taxdmp",
+            "--host",
+            "9606",
+            "--pathogen-table",
+            "t.tsv"
+        ])));
+        let index = ["metax", "index", "ref.fa", "-o", "db"];
+        assert!(parses(&[&index[..], &["--no-taxdmp"]].concat()));
+        assert!(!parses(
+            &[&index[..], &["--no-taxdmp", "--dmp-dir", "taxonomy"]].concat()
+        ));
     }
 
     #[test]

@@ -15,9 +15,11 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::progress::{self, ProgressOptions};
+use crate::taxonomy::field::{FieldTaxids, FieldTokens};
+use crate::taxonomy::labels::taxid_of_key;
 use crate::taxonomy::{
-    pack_dump, DumpProvenance, TaxonomyRecord, TaxonomySource, DATABASE_TAXDMP_ARCHIVE,
-    DATABASE_TAXDMP_DIR, TAXONOMY_RECORD_FILE,
+    pack_dump, DumpProvenance, LabelTaxa, TaxonKey, TaxonomyRecord, TaxonomySource,
+    DATABASE_TAXDMP_ARCHIVE, DATABASE_TAXDMP_DIR, TAXONOMY_RECORD_FILE,
 };
 use metam::{
     index::{
@@ -41,6 +43,8 @@ const DB_VERSION_TYPED: &str = "3";
 /// Typed layout plus a `declared_genome_size` column, written when at least
 /// one marker genome declares the size of its whole genome.
 const DB_VERSION_SIZED: &str = "4";
+/// Header line of a database whose taxonomy fields hold catalogue labels, not NCBI taxids.
+const TAXONOMY_LABELS: &str = "#taxonomy\tlabels";
 const COLUMNS_GENOMES: &str =
     "reference_name\treference_length\tfull_genome_size\teffective_indexed_size\tgenome\tcontig\ttaxonomy";
 pub const DEFAULT_SEED_CHUNK_MIB: usize = DEFAULT_INDEX_SEED_CHUNK_MIB;
@@ -152,9 +156,33 @@ pub struct DatabaseMetadata {
     pub metam_index: PathBuf,
     pub references: Vec<ReferenceMetadata>,
     pub is_fractional: bool,
+    /// The taxa of a database built with `--no-taxdmp`, whose taxonomy fields hold labels.
+    pub labels: Option<Arc<LabelTaxa>>,
 }
 
 impl DatabaseMetadata {
+    /// The strain and terminal taxa that a reference taxonomy `field` names: NCBI taxids, or
+    /// the numbers of the label taxa.
+    pub fn field_taxids(&self, field: &str) -> Result<FieldTaxids> {
+        match &self.labels {
+            Some(labels) => labels.taxids(field),
+            None => FieldTaxids::parse(field),
+        }
+    }
+
+    /// Taxon `taxid` as the outputs write it.
+    pub fn taxon_key(&self, taxid: u32) -> TaxonKey<'_> {
+        TaxonKey {
+            taxid,
+            labels: self.labels.as_deref(),
+        }
+    }
+
+    /// The taxon that the outputs write as `key`.
+    pub fn taxid_of_key(&self, key: &str) -> Option<u32> {
+        taxid_of_key(key, self.labels.as_deref())
+    }
+
     /// `Some(type)` when every reference has that type, `None` when mixed.
     pub fn uniform_reference_type(&self) -> Option<ReferenceType> {
         let first = self.references.first()?.reference_type;
@@ -187,6 +215,9 @@ impl DatabaseMetadata {
         } else {
             b"absolute\n"
         });
+        if self.labels.is_some() {
+            hasher.update(b"labels\n");
+        }
         let mut row = Vec::new();
         for reference in &self.references {
             row.clear();
@@ -255,13 +286,6 @@ pub struct ReferenceMetadata {
     /// length. Used for the unclassified estimate and to bound rows above
     /// species beside kept marker genomes, never for scaling read counts.
     pub declared_genome_size: Option<usize>,
-}
-
-impl ReferenceMetadata {
-    /// Taxid of the profile endpoint the reference supports.
-    pub fn profile_taxid(&self) -> Result<u32> {
-        Ok(parse_taxonomy_field(&self.taxonomy_field)?.profile_taxid)
-    }
 }
 
 /// Genome-type species of every genus that also holds marker-type species,
@@ -339,7 +363,7 @@ pub fn build_database(
     _compress_reference: bool,
     types: &ReferenceTypes,
     options: &MetamIndexOptions,
-    taxonomy: Option<&TaxonomySource>,
+    taxa: IndexTaxa,
 ) -> Result<PathBuf> {
     let outdir_path = Path::new(outdir);
     match fs::symlink_metadata(outdir_path) {
@@ -366,7 +390,11 @@ pub fn build_database(
         validate_subsample_params(params, threads)?;
     }
 
-    let input = read_reference_fasta(fasta_path, types)?;
+    let labelled = matches!(taxa, IndexTaxa::Labels);
+    let input = read_reference_fasta(fasta_path, types, labelled)?;
+    let labels = labelled
+        .then(|| check_labels(&input, outdir_path, options.quiet))
+        .transpose()?;
     let selected = select_index_records(&input, subsample, threads)?;
     drop(input);
     if selected.is_empty() {
@@ -374,16 +402,17 @@ pub fn build_database(
     }
     // Check the reference taxids against the taxonomy before the index build;
     // the taxonomy is freed before the build starts.
-    let taxonomy = taxonomy
-        .map(|source| {
+    let taxonomy = match taxa {
+        IndexTaxa::Taxids(Some(source)) => Some((
+            source,
             record_reference_taxa(
                 source,
                 selected.iter().map(|record| &record.taxonomy),
                 options.quiet,
-            )
-            .map(|record| (source, record))
-        })
-        .transpose()?;
+            )?,
+        )),
+        IndexTaxa::Taxids(None) | IndexTaxa::Labels => None,
+    };
 
     let staging_path = create_database_staging_directory(outdir_path)?;
     let mut cleanup_staging = RemoveDirOnDrop::new(staging_path.clone());
@@ -404,8 +433,13 @@ pub fn build_database(
     let (references, indexed) = if force_sampled_field {
         let reference_path = staging_path.join(MAPPING_REFERENCE_FILE);
         let _cleanup_reference = RemoveFileOnDrop::new(reference_path.clone());
-        let references =
-            write_metam_reference(&reference_path, fasta_path, selected, force_sampled_field)?;
+        let references = write_metam_reference(
+            &reference_path,
+            fasta_path,
+            selected,
+            force_sampled_field,
+            labelled,
+        )?;
         let indexed = run_metam_index(
             &reference_path,
             &index_path,
@@ -431,6 +465,7 @@ pub fn build_database(
         metam_index: PathBuf::from(METAM_INDEX_FILE),
         is_fractional: force_sampled_field,
         references,
+        labels: labels.map(Arc::new),
     };
     let tsv_path = staging_path.join(DB_TSV_FILE);
     write_db_tsv(&tsv_path, &metadata)?;
@@ -445,6 +480,46 @@ pub fn build_database(
     Ok(outdir_path.join(DB_TSV_FILE))
 }
 
+/// How the reference FASTA names its taxa.
+#[derive(Clone, Copy)]
+pub enum IndexTaxa<'a> {
+    /// NCBI taxids, checked against the dump when one is given, which is then
+    /// stored with the database.
+    Taxids(Option<&'a TaxonomySource>),
+    /// Catalogue labels (`--no-taxdmp`): no dump is used.
+    Labels,
+}
+
+/// The taxa of the genomes' label fields. Every problem is listed in
+/// `<output>.label_problems.tsv` beside the output folder and reported by
+/// kind.
+fn check_labels(input: &ReferenceInput, output: &Path, quiet: bool) -> Result<LabelTaxa> {
+    let fields = input
+        .genomes
+        .iter()
+        .map(|genome| (genome.genome.as_str(), genome.taxonomy.raw.as_str()));
+    match LabelTaxa::new(fields) {
+        Ok(taxa) => {
+            if !quiet {
+                log_message("taxonomy", format_args!("labels label_taxa={}", taxa.len()));
+            }
+            Ok(taxa)
+        }
+        Err(problems) => {
+            let mut path = output.as_os_str().to_owned();
+            path.push(".label_problems.tsv");
+            let path = PathBuf::from(path);
+            match problems.write_tsv(&path) {
+                Ok(()) => problems.fail(Some(&path)),
+                Err(error) => {
+                    eprintln!("[index] warning: {error:#}");
+                    problems.fail(None)
+                }
+            }
+        }
+    }
+}
+
 /// Record the taxa that the selected references name in the taxonomy dump
 /// of `source`; fails when the dump lacks any of them.
 fn record_reference_taxa<'a>(
@@ -456,8 +531,10 @@ fn record_reference_taxa<'a>(
     let mut previous = None;
     for taxonomy in references {
         if previous != Some(taxonomy) {
-            taxids.insert(taxonomy.profile_taxid);
-            taxids.extend(taxonomy.primary_taxid);
+            if let SpecTaxa::Taxids(taxa) = taxonomy.taxa {
+                taxids.insert(taxa.terminal);
+                taxids.extend(taxa.strain);
+            }
             previous = Some(taxonomy);
         }
     }
@@ -494,6 +571,12 @@ pub fn attach_taxonomy(database: &Path, source: &TaxonomySource) -> Result<()> {
         }
     }
     let metadata = DatabaseMetadata::load(&directory)?;
+    if metadata.labels.is_some() {
+        bail!(
+            "{} names its taxa by labels (built with --no-taxdmp) and takes no taxonomy dump",
+            directory.display()
+        );
+    }
     let mut references = Vec::new();
     let mut previous: Option<&str> = None;
     for reference in &metadata.references {
@@ -687,6 +770,7 @@ fn load_db_tsv(path: &Path) -> Result<DatabaseMetadata> {
     let mut declared_type: Option<String> = None;
     let mut metam_index: Option<PathBuf> = None;
     let mut is_fractional = false;
+    let mut labelled = false;
     let mut references: Vec<ReferenceMetadata> = Vec::new();
 
     // One line buffer for the whole file: a database of marker genes has tens
@@ -750,6 +834,7 @@ fn load_db_tsv(path: &Path) -> Result<DatabaseMetadata> {
                 is_fractional = parse_bool(value)
                     .with_context(|| format!("invalid fractional flag on line {}", line_no + 1))?;
             }
+            ["#taxonomy", "labels"] => labelled = true,
             ["#reference_type", value] if extra_columns.is_some_and(|extra| extra > 0) => {
                 declared_type = Some((*value).to_string());
             }
@@ -837,10 +922,23 @@ fn load_db_tsv(path: &Path) -> Result<DatabaseMetadata> {
     if references.is_empty() {
         bail!("{} contains no reference metadata", path.display());
     }
+    let labels = labelled
+        .then(|| {
+            LabelTaxa::new(
+                references
+                    .iter()
+                    .map(|reference| (&*reference.genome, &*reference.taxonomy_field)),
+            )
+            .or_else(|problems| problems.fail(None))
+            .with_context(|| format!("invalid taxonomy labels in {}", path.display()))
+        })
+        .transpose()?
+        .map(Arc::new);
     let metadata = DatabaseMetadata {
         metam_index,
         references,
         is_fractional,
+        labels,
     };
     if let Some(declared) = declared_type {
         if declared != metadata.reference_type_label() {
@@ -853,6 +951,28 @@ fn load_db_tsv(path: &Path) -> Result<DatabaseMetadata> {
         }
     }
     Ok(metadata)
+}
+
+/// Whether the database at `path` (its folder or metadata file) names its
+/// taxa by labels; only the header lines of its metadata are read.
+pub fn names_taxa_by_labels(path: &Path) -> Result<bool> {
+    let path = resolve_db_path(path)?;
+    let mut reader = open_metadata_reader(&path)?;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader
+            .read_line(&mut line)
+            .with_context(|| format!("failed reading {}", path.display()))?
+            == 0
+            || !line.starts_with('#')
+        {
+            return Ok(false);
+        }
+        if line.trim_end_matches(['\n', '\r']) == TAXONOMY_LABELS {
+            return Ok(true);
+        }
+    }
 }
 
 fn open_metadata_reader(path: &Path) -> Result<Box<dyn BufRead>> {
@@ -927,6 +1047,9 @@ fn write_db_tsv_body(writer: &mut dyn Write, metadata: &DatabaseMetadata) -> Res
         metadata.metam_index.to_string_lossy()
     )?;
     writeln!(writer, "#fractional\t{}", metadata.is_fractional)?;
+    if metadata.labels.is_some() {
+        writeln!(writer, "{TAXONOMY_LABELS}")?;
+    }
     if typed {
         writeln!(
             writer,
@@ -966,11 +1089,20 @@ fn write_db_tsv_body(writer: &mut dyn Write, metadata: &DatabaseMetadata) -> Res
     Ok(())
 }
 
+/// A genome's taxonomy field.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct TaxonomySpec {
+    /// The field as stored: as given for taxids, the tokens from the highest
+    /// rank down for labels.
     raw: String,
-    primary_taxid: Option<u32>,
-    profile_taxid: u32,
+    taxa: SpecTaxa,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SpecTaxa {
+    Taxids(FieldTaxids),
+    /// Labels, checked together once every genome is read.
+    Labels,
 }
 
 #[derive(Clone, Debug)]
@@ -1052,7 +1184,13 @@ impl SelectedRecord {
     }
 }
 
-fn read_reference_fasta(path: &Path, types: &ReferenceTypes) -> Result<ReferenceInput> {
+/// The genomes of the reference FASTA at `path`; their taxonomy fields hold
+/// labels when `labelled`.
+fn read_reference_fasta(
+    path: &Path,
+    types: &ReferenceTypes,
+    labelled: bool,
+) -> Result<ReferenceInput> {
     let reader = open_text_reader(path)?;
     let reader = BufReader::new(reader);
     let mut genomes: IndexMap<String, GenomeInput> = IndexMap::new();
@@ -1064,7 +1202,12 @@ fn read_reference_fasta(path: &Path, types: &ReferenceTypes) -> Result<Reference
         let line = line.with_context(|| format!("failed reading FASTA {}", path.display()))?;
         if let Some(rest) = line.strip_prefix('>') {
             if let Some(header) = current_header.take() {
-                record_order.push(store_input_record(&mut genomes, &header, current_len)?);
+                record_order.push(store_input_record(
+                    &mut genomes,
+                    &header,
+                    current_len,
+                    labelled,
+                )?);
                 current_len = 0;
             }
             current_header = Some(rest.trim().to_string());
@@ -1085,7 +1228,12 @@ fn read_reference_fasta(path: &Path, types: &ReferenceTypes) -> Result<Reference
         }
     }
     if let Some(header) = current_header.take() {
-        record_order.push(store_input_record(&mut genomes, &header, current_len)?);
+        record_order.push(store_input_record(
+            &mut genomes,
+            &header,
+            current_len,
+            labelled,
+        )?);
     }
     if genomes.is_empty() {
         bail!("reference FASTA contains no records");
@@ -1164,11 +1312,12 @@ fn store_input_record(
     genomes: &mut IndexMap<String, GenomeInput>,
     header: &str,
     length: usize,
+    labelled: bool,
 ) -> Result<RecordPosition> {
     if header.is_empty() {
         bail!("empty FASTA header");
     }
-    let parsed = parse_input_header(header)?;
+    let parsed = parse_input_header(header, labelled)?;
     if length == 0 {
         bail!(
             "reference {}|{} has empty sequence",
@@ -1239,18 +1388,36 @@ struct ParsedHeader {
     genome_size: Option<usize>,
 }
 
-fn parse_input_header(header: &str) -> Result<ParsedHeader> {
+/// A hint for a malformed header of a label FASTA.
+const LABEL_HINT: &str =
+    "a label holds only letters, digits, '_', '.' and '-'; replace '|', ';', ':' and whitespace in labels with '_'";
+
+/// The fields of a reference FASTA header; the taxonomy field holds labels
+/// when `labelled`.
+fn parse_input_header(header: &str, labelled: bool) -> Result<ParsedHeader> {
+    let hint = || {
+        if labelled {
+            format!(" ({LABEL_HINT})")
+        } else {
+            String::new()
+        }
+    };
     let fields: Vec<&str> = header.split('|').collect();
     if fields.len() != 3 && fields.len() != 4 {
         bail!(
-            "malformed header '{}'; expected genome|contig|taxonomy or genome|contig|taxonomy|genome_size",
-            header
+            "malformed header '{}'; expected genome|contig|taxonomy or genome|contig|taxonomy|genome_size{}",
+            header,
+            hint()
         );
     }
     let genome = required_id_field(fields[0], "genome accession", header)?;
     let contig = required_id_field(fields[1], "contig id", header)?;
-    let taxonomy = parse_taxonomy_field(fields[2])
-        .with_context(|| format!("malformed taxonomy field in header '{}'", header))?;
+    let taxonomy = if labelled {
+        parse_label_field(fields[2])
+    } else {
+        parse_taxonomy_field(fields[2])
+    }
+    .with_context(|| format!("malformed taxonomy field in header '{}'{}", header, hint()))?;
     let genome_size = if fields.len() == 4 && !fields[3].trim().is_empty() {
         Some(parse_positive_usize(fields[3].trim(), "genome size")?)
     } else {
@@ -1287,56 +1454,30 @@ fn parse_taxonomy_field(value: &str) -> Result<TaxonomySpec> {
     if raw.contains('\t') || raw.chars().any(char::is_whitespace) {
         bail!("taxonomy field must not contain whitespace or tabs");
     }
-    let mut seen: HashMap<char, u32> = HashMap::new();
-    for token in raw.split(';') {
-        if token.is_empty() {
-            bail!("empty taxonomy token in '{}'", raw);
-        }
-        let (prefix, taxid) = token
-            .split_once(':')
-            .ok_or_else(|| anyhow!("taxonomy token '{}' is missing ':'", token))?;
-        let mut chars = prefix.chars();
-        let rank = chars
-            .next()
-            .ok_or_else(|| anyhow!("empty taxonomy prefix in '{}'", token))?;
-        if chars.next().is_some() || !matches!(rank, 't' | 's' | 'g' | 'f' | 'o' | 'c' | 'p' | 'k')
-        {
-            bail!("unsupported taxonomy prefix '{}' in '{}'", prefix, raw);
-        }
-        if seen.contains_key(&rank) {
-            bail!("duplicate taxonomy prefix '{}' in '{}'", rank, raw);
-        }
-        seen.insert(rank, parse_positive_u32(taxid, "taxid")?);
-    }
-    if seen.contains_key(&'t') && !seen.contains_key(&'s') {
-        bail!(
-            "taxonomy field '{}' has t:<strain_taxid> but no s:<species_taxid>",
-            raw
-        );
-    }
-    let profile_taxid = if let Some(species) = seen.get(&'s') {
-        *species
-    } else {
-        ['g', 'f', 'o', 'c', 'p', 'k']
-            .iter()
-            .find_map(|rank| seen.get(rank).copied())
-            .ok_or_else(|| anyhow!("taxonomy field '{}' contains no supported taxid", raw))?
-    };
     Ok(TaxonomySpec {
         raw: raw.to_string(),
-        primary_taxid: seen.get(&'t').copied(),
-        profile_taxid,
+        taxa: SpecTaxa::Taxids(FieldTaxids::parse(raw)?),
     })
 }
 
-fn parse_positive_u32(value: &str, label: &str) -> Result<u32> {
-    let parsed: u32 = value
-        .parse()
-        .with_context(|| format!("{label} '{}' is not an unsigned integer", value))?;
-    if parsed == 0 {
-        bail!("{label} must be greater than zero");
+/// A taxonomy field of labels, stored with its tokens from the highest rank
+/// down; the labels are checked once every genome is read.
+fn parse_label_field(value: &str) -> Result<TaxonomySpec> {
+    let raw = value.trim();
+    if raw.is_empty() {
+        bail!("taxonomy field is empty");
     }
-    Ok(parsed)
+    let tokens = FieldTokens::parse(raw)?;
+    let mut ordered = tokens.iter().collect::<Vec<_>>();
+    ordered.reverse();
+    Ok(TaxonomySpec {
+        raw: ordered
+            .iter()
+            .map(|(prefix, label)| format!("{prefix}:{label}"))
+            .collect::<Vec<_>>()
+            .join(";"),
+        taxa: SpecTaxa::Labels,
+    })
 }
 
 fn parse_positive_usize(value: &str, label: &str) -> Result<usize> {
@@ -1729,6 +1870,7 @@ fn write_metam_reference(
     source_fasta: &Path,
     records: Vec<SelectedRecord>,
     force_sampled_field: bool,
+    labelled: bool,
 ) -> Result<Vec<ReferenceMetadata>> {
     let mut writer = BufWriter::new(
         File::create(path).with_context(|| format!("failed to create {}", path.display()))?,
@@ -1756,6 +1898,7 @@ fn write_metam_reference(
         &mut selected_by_source,
         &mut writer,
         &mut references,
+        labelled,
     )?;
     writer.flush()?;
     if !selected_by_source.is_empty() {
@@ -1784,6 +1927,7 @@ fn stream_selected_reference_records(
     selected_by_source: &mut HashMap<(String, String), Vec<PreparedRecord>>,
     writer: &mut dyn Write,
     references: &mut Vec<ReferenceMetadata>,
+    labelled: bool,
 ) -> Result<()> {
     let reader = open_text_reader(source_fasta)?;
     let reader = BufReader::new(reader);
@@ -1806,7 +1950,7 @@ fn stream_selected_reference_records(
             )?;
             sequence.clear();
             let header = rest.trim().to_string();
-            let parsed = parse_input_header(&header)?;
+            let parsed = parse_input_header(&header, labelled)?;
             let key = (parsed.genome, parsed.contig);
             capture = selected_by_source.contains_key(&key);
             current_key = Some(key);
@@ -1902,18 +2046,29 @@ fn write_normalized_sequence(writer: &mut dyn Write, sequence: &[u8]) -> Result<
 }
 
 fn metax_reference_name(record: &SelectedRecord, force_sampled_field: bool) -> String {
-    let primary = record
-        .taxonomy
-        .primary_taxid
-        .map(|v| v.to_string())
-        .unwrap_or_else(|| "0".to_string());
+    // The strain and terminal taxa: taxids, or the tokens of a label field
+    // (labels hold no '|').
+    let (primary, terminal) = match record.taxonomy.taxa {
+        SpecTaxa::Taxids(taxa) => (
+            taxa.strain
+                .map_or_else(|| "0".to_string(), |v| v.to_string()),
+            taxa.terminal.to_string(),
+        ),
+        SpecTaxa::Labels => {
+            let tokens =
+                FieldTokens::parse(&record.taxonomy.raw).expect("a stored label field parses");
+            let (prefix, label) = tokens.terminal();
+            (
+                tokens
+                    .strain()
+                    .map_or_else(|| "0".to_string(), |strain| format!("t:{strain}")),
+                format!("{prefix}:{label}"),
+            )
+        }
+    };
     let mut name = format!(
         "{}|{}|{}|{}|{}",
-        record.genome,
-        primary,
-        record.taxonomy.profile_taxid,
-        record.contig,
-        record.full_genome_size
+        record.genome, primary, terminal, record.contig, record.full_genome_size
     );
     if force_sampled_field {
         name.push('|');
@@ -2134,8 +2289,16 @@ fn ensure_tsv_safe(value: &str, label: &str) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn taxids(strain: Option<u32>, terminal: u32, terminal_prefix: char) -> SpecTaxa {
+        SpecTaxa::Taxids(FieldTaxids {
+            strain,
+            terminal,
+            terminal_prefix,
+        })
+    }
+
     fn parse(header: &str) -> ParsedHeader {
-        parse_input_header(header).unwrap()
+        parse_input_header(header, false).unwrap()
     }
 
     fn test_index_options(temp_dir: Option<PathBuf>) -> MetamIndexOptions {
@@ -2162,26 +2325,23 @@ mod tests {
         let h = parse("GCF_1|contig1|t:10;s:20|1000");
         assert_eq!(h.genome, "GCF_1");
         assert_eq!(h.contig, "contig1");
-        assert_eq!(h.taxonomy.primary_taxid, Some(10));
-        assert_eq!(h.taxonomy.profile_taxid, 20);
+        assert_eq!(h.taxonomy.taxa, taxids(Some(10), 20, 's'));
         assert_eq!(h.genome_size, Some(1000));
 
         let h = parse("GCF_2|c|s:562");
-        assert_eq!(h.taxonomy.primary_taxid, None);
-        assert_eq!(h.taxonomy.profile_taxid, 562);
+        assert_eq!(h.taxonomy.taxa, taxids(None, 562, 's'));
 
         let h = parse("GCF_3|c|g:561|");
-        assert_eq!(h.taxonomy.primary_taxid, None);
-        assert_eq!(h.taxonomy.profile_taxid, 561);
+        assert_eq!(h.taxonomy.taxa, taxids(None, 561, 'g'));
     }
 
     #[test]
     fn rejects_malformed_headers_and_taxonomy() {
-        assert!(parse_input_header("G|c").is_err());
-        assert!(parse_input_header("G|c|x:1").is_err());
-        assert!(parse_input_header("G|c|t:1").is_err());
-        assert!(parse_input_header("G|c|s:0").is_err());
-        assert!(parse_input_header("G|c|s:1|abc").is_err());
+        assert!(parse_input_header("G|c", false).is_err());
+        assert!(parse_input_header("G|c|x:1", false).is_err());
+        assert!(parse_input_header("G|c|t:1", false).is_err());
+        assert!(parse_input_header("G|c|s:0", false).is_err());
+        assert!(parse_input_header("G|c|s:1|abc", false).is_err());
     }
 
     #[test]
@@ -2193,8 +2353,7 @@ mod tests {
             source_name: "G|ctg|t:7;s:8|100".into(),
             taxonomy: TaxonomySpec {
                 raw: "t:7;s:8".into(),
-                primary_taxid: Some(7),
-                profile_taxid: 8,
+                taxa: taxids(Some(7), 8, 's'),
             },
             reference_type: ReferenceType::Genome,
             full_genome_size: 100,
@@ -2215,8 +2374,7 @@ mod tests {
             source_name: "G|ctg|s:8|100".into(),
             taxonomy: TaxonomySpec {
                 raw: "s:8".into(),
-                primary_taxid: None,
-                profile_taxid: 8,
+                taxa: taxids(None, 8, 's'),
             },
             reference_type: ReferenceType::Genome,
             full_genome_size: 100,
@@ -2244,6 +2402,7 @@ mod tests {
         let metadata = DatabaseMetadata {
             metam_index: PathBuf::from("metax_db.mxi"),
             is_fractional: false,
+            labels: None,
             references: vec![ReferenceMetadata {
                 name: "GCF_1|ctg1|s:20|1000".into(),
                 length: 500,
@@ -2345,7 +2504,7 @@ mod tests {
             false,
             &ReferenceTypes::default(),
             &options,
-            None,
+            IndexTaxa::Taxids(None),
         )
         .unwrap_err();
 
@@ -2379,7 +2538,7 @@ mod tests {
             false,
             &ReferenceTypes::default(),
             &options,
-            None,
+            IndexTaxa::Taxids(None),
         )
         .unwrap_err();
 
@@ -2410,7 +2569,7 @@ mod tests {
             false,
             &ReferenceTypes::default(),
             &options,
-            None,
+            IndexTaxa::Taxids(None),
         )
         .unwrap();
 
@@ -2468,7 +2627,7 @@ mod tests {
             false,
             &ReferenceTypes::default(),
             &test_index_options(None),
-            Some(&source),
+            IndexTaxa::Taxids(Some(&source)),
         )
         .unwrap();
 
@@ -2523,7 +2682,7 @@ mod tests {
             false,
             &ReferenceTypes::default(),
             &test_index_options(None),
-            None,
+            IndexTaxa::Taxids(None),
         )
         .unwrap();
         assert!(!output.join(DATABASE_TAXDMP_ARCHIVE).exists());
@@ -2569,7 +2728,7 @@ mod tests {
             false,
             &ReferenceTypes::default(),
             &test_index_options(None),
-            None,
+            IndexTaxa::Taxids(None),
         )
         .unwrap();
         let before = std::fs::read_dir(&output).unwrap().count();
@@ -2601,7 +2760,7 @@ mod tests {
             false,
             &ReferenceTypes::default(),
             &test_index_options(Some(directory.path().to_path_buf())),
-            Some(&source),
+            IndexTaxa::Taxids(Some(&source)),
         )
         .unwrap_err();
 
@@ -2656,7 +2815,7 @@ mod tests {
             false,
             &ReferenceTypes::default(),
             &test_index_options(None),
-            None,
+            IndexTaxa::Taxids(None),
         )
         .unwrap();
         let loaded = DatabaseMetadata::load(&output).unwrap();
@@ -2757,7 +2916,7 @@ mod tests {
             false,
             &ReferenceTypes::new(ReferenceType::Genome, Some(&table)).unwrap(),
             &test_index_options(None),
-            None,
+            IndexTaxa::Taxids(None),
         )
         .unwrap();
         let mut text = String::new();
@@ -2853,6 +3012,7 @@ mod tests {
                     reference("d", usize::MAX, ReferenceType::Genome, None),
                 ],
                 is_fractional,
+                labels: None,
             };
             let mut hasher = xxhash_rust::xxh3::Xxh3::new();
             hasher.update(if is_fractional {
@@ -3047,5 +3207,122 @@ mod tests {
             std::fs::write(&path, &text).unwrap();
             assert_eq!(load_db_tsv(&path).is_ok(), ok, "{text}");
         }
+    }
+
+    #[test]
+    fn a_database_of_labels_is_built_without_a_dump_and_loads_its_taxa() {
+        let directory = tempfile::tempdir().unwrap();
+        let fasta = directory.path().join("reference.fa");
+        let output = directory.path().join("database");
+        let records = [
+            "SGB1_rep|c1|s:SGB1;g:GGB1;d:Bacteria",
+            "SGB1_rep|c2|d:Bacteria;g:GGB1;s:SGB1",
+            "bin.3|c1|s:SGB2",
+        ];
+        let text = records
+            .iter()
+            .enumerate()
+            .map(|(i, header)| format!(">{header}\n{}\n", test_sequence(i as u64 + 1, 600)))
+            .collect::<String>();
+        std::fs::write(&fasta, text).unwrap();
+        build_database(
+            fasta.to_str().unwrap(),
+            output.to_str().unwrap(),
+            None,
+            Some(2),
+            false,
+            &ReferenceTypes::default(),
+            &test_index_options(None),
+            IndexTaxa::Labels,
+        )
+        .unwrap();
+        assert!(!output.join(DATABASE_TAXDMP_ARCHIVE).exists());
+        assert!(!output.join(TAXONOMY_RECORD_FILE).exists());
+        assert!(names_taxa_by_labels(&output).unwrap());
+        let loaded = DatabaseMetadata::load(&output).unwrap();
+        // Fields are stored from the highest rank down, whatever their order.
+        assert_eq!(
+            loaded
+                .references
+                .iter()
+                .map(|reference| &*reference.taxonomy_field)
+                .collect::<Vec<_>>(),
+            [
+                "d:Bacteria;g:GGB1;s:SGB1",
+                "d:Bacteria;g:GGB1;s:SGB1",
+                "s:SGB2"
+            ]
+        );
+        let labels = loaded.labels.as_deref().unwrap();
+        assert_eq!(labels.len(), 4);
+        let taxa = loaded.field_taxids("s:SGB2").unwrap();
+        assert_eq!(loaded.taxon_key(taxa.terminal).to_string(), "s:SGB2");
+        assert_eq!(loaded.taxid_of_key("s:SGB2"), Some(taxa.terminal));
+        // A database of taxids keeps its fingerprint; a database of labels says so.
+        let mut taxids = loaded.clone();
+        taxids.labels = None;
+        assert_ne!(taxids.fingerprint(), loaded.fingerprint());
+        let dump = directory.path().join("taxonomy");
+        write_test_dump(&dump);
+        let source = TaxonomySource::prepare(dump.to_str(), None).unwrap();
+        let error = attach_taxonomy(&output, &source).unwrap_err().to_string();
+        assert!(error.contains("names its taxa by labels"), "{error}");
+    }
+
+    #[test]
+    fn a_label_fasta_with_problems_is_rejected_with_every_genome_listed() {
+        let directory = tempfile::tempdir().unwrap();
+        let fasta = directory.path().join("reference.fa");
+        let output = directory.path().join("database");
+        let records = [
+            "A|c1|s:Escherichia coli;g:Escherichia",
+            "B|c1|g:G1;s:S1",
+            "C|c1|g:G2;s:S1",
+            "D|c1|s:562",
+        ];
+        let text = records
+            .iter()
+            .enumerate()
+            .map(|(i, header)| format!(">{header}\n{}\n", test_sequence(i as u64 + 1, 600)))
+            .collect::<String>();
+        std::fs::write(&fasta, text).unwrap();
+        let error = build_database(
+            fasta.to_str().unwrap(),
+            output.to_str().unwrap(),
+            None,
+            Some(2),
+            false,
+            &ReferenceTypes::default(),
+            &test_index_options(None),
+            IndexTaxa::Labels,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.starts_with("4 problems in the taxonomy labels"),
+            "{error}"
+        );
+        assert!(!output.exists());
+        let listed =
+            std::fs::read_to_string(directory.path().join("database.label_problems.tsv")).unwrap();
+        let kinds = listed
+            .lines()
+            .skip(1)
+            .map(|line| line.split('\t').take(2).collect::<Vec<_>>().join(" "))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            kinds,
+            ["characters A", "mixed D", "hierarchy B", "hierarchy C"]
+        );
+        // A '|' in a label breaks the header; the error says how to write labels.
+        std::fs::write(&fasta, ">A|c1|g:G|1;s:S|1000\nACGT\n").unwrap();
+        let error = read_reference_fasta(&fasta, &ReferenceTypes::default(), true)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains("replace '|', ';', ':' and whitespace"),
+            "{error}"
+        );
     }
 }

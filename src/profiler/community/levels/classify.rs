@@ -45,6 +45,7 @@ use crate::profiler::community::MappingData;
 use crate::profiler::output::{
     create_classification_writer, finish_classification_writer, format_five,
 };
+use crate::taxonomy::{LabelTaxa, TaxonKey, Taxonomy};
 
 /// Columns of the per-read classifications, named on their second line.
 pub(super) const CLASSIFY_COLUMNS: [&str; 5] = ["read_id", "taxid", "rank", "taxids", "shares"];
@@ -116,11 +117,18 @@ impl Classifications<'_> {
         header: &str,
         blocks: &[TaxonBlock],
         data: &MappingData,
+        taxonomy: &Taxonomy,
     ) -> Result<usize> {
         let mut writer = create_classification_writer(path)?;
         writer.write_all(header.as_bytes())?;
+        let labels = taxonomy.labels();
         let written = self.for_each_row(blocks, |read, shares| {
-            write_row(&mut writer, &data.read_alignments[read].read_name, shares)
+            write_row(
+                &mut writer,
+                &data.read_alignments[read].read_name,
+                shares,
+                labels,
+            )
         })?;
         finish_classification_writer(writer)?;
         Ok(written)
@@ -231,13 +239,20 @@ fn renormalise(shares: &mut Shares) -> bool {
 }
 
 /// Write one row of the file: read id, taxid and rank of the largest share,
-/// the taxids, and the shares (`1` for a single one, else five decimals).
-fn write_row(out: &mut impl Write, read: &str, shares: &Shares) -> std::io::Result<()> {
+/// the taxids, and the shares (`1` for a single one, else five decimals). The
+/// taxa of a label database are written as their tokens.
+fn write_row(
+    out: &mut impl Write,
+    read: &str,
+    shares: &Shares,
+    labels: Option<&LabelTaxa>,
+) -> std::io::Result<()> {
+    let key = |taxid| TaxonKey { taxid, labels };
     let (taxid, rank, _) = shares[0];
-    write!(out, "{read}\t{taxid}\t{rank}\t")?;
+    write!(out, "{read}\t{}\t{rank}\t", key(taxid))?;
     for (index, share) in shares.iter().enumerate() {
         let separator = if index == 0 { "" } else { ";" };
-        write!(out, "{separator}{}", share.0)?;
+        write!(out, "{separator}{}", key(share.0))?;
     }
     if shares.len() == 1 {
         return out.write_all(b"\t1\n");
@@ -279,7 +294,7 @@ mod tests {
             .into_iter()
             .map(|(read, shares)| {
                 let mut line = Vec::new();
-                write_row(&mut line, &format!("read{read}"), &shares).unwrap();
+                write_row(&mut line, &format!("read{read}"), &shares, None).unwrap();
                 String::from_utf8(line).unwrap().trim_end().to_string()
             })
             .collect()
@@ -433,13 +448,13 @@ mod tests {
         assert_eq!(shares[1].0, 100);
         assert!(!renormalise(&mut vec![(1, "species", 0.0)]));
         let mut line = Vec::new();
-        write_row(&mut line, "r", &shares).unwrap();
+        write_row(&mut line, "r", &shares, None).unwrap();
         assert_eq!(
             String::from_utf8(line).unwrap(),
             "r\t7\tspecies\t7;100\t0.50000;0.50000\n"
         );
         let mut line = Vec::new();
-        write_row(&mut line, "r", &shares[..1].to_vec()).unwrap();
+        write_row(&mut line, "r", &shares[..1].to_vec(), None).unwrap();
         assert_eq!(String::from_utf8(line).unwrap(), "r\t7\tspecies\t7\t1\n");
         // The names of these five fields, on the file's second line.
         assert_eq!(
