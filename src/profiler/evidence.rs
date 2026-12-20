@@ -271,8 +271,7 @@ pub(crate) fn calculate_coverage(
     // against a genome-wide expectation, and the low ratio rejects
     // contamination and cross-mapping. The ratio floors assume this
     // expectation.
-    let flex_bins = (genome_size.sqrt() / 2.0).floor().max(1.0);
-    let expected_flex_chunk = 1.0 - (1.0 - 1.0 / flex_bins).powf(assembly.count as f64);
+    let expected_flex_chunk = expected_chunk_breadth(genome_size, 2.0, assembly.count as f64);
     let oebr = ratio_or_nan(breadth, expected_breadth);
     let coebr = ratio_or_nan(flex_chunk, expected_flex_chunk);
     let tests = multiple_testing_taxa.max(1) as f64;
@@ -392,8 +391,18 @@ pub(crate) fn expected_breadth(depth: f64, count: f64) -> f64 {
     }
 }
 
+/// Expected share of a genome of `genome_size` bases that `count` chunks of
+/// `width` times `√genome_size` bases reach when they fall uniformly: the
+/// genome is cut into `⌊√genome_size / width⌋` bins, at least one, and a bin
+/// is reached when a chunk falls in it.
 #[inline]
-fn ratio_or_nan(observed: f64, expected: f64) -> f64 {
+pub(crate) fn expected_chunk_breadth(genome_size: f64, width: f64, count: f64) -> f64 {
+    let bins = (genome_size.sqrt() / width).floor().max(1.0);
+    1.0 - (1.0 - 1.0 / bins).powf(count)
+}
+
+#[inline]
+pub(crate) fn ratio_or_nan(observed: f64, expected: f64) -> f64 {
     if expected > 0.0 {
         observed / expected
     } else {

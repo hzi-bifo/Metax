@@ -651,7 +651,7 @@ Columns, with `NA` where a value does not apply:
 | `window_spread` | share of the genome's windows that the reads of a genus or higher row reach; on a marker genome the windows cut its genes laid end to end, and the share is shown but not tested |
 | `genome_tests` | `passed`, each failed test with its value and bound, or why the row was not tested; a genus row names the kind of read first |
 | `decision` | `kept` when the taxon has rows of its own in the profile, otherwise `removed` |
-| `reason` | the outcome in words; a genus or higher taxon gives its reads, their mean identity, genes hit on a marker genome, chunk ratio or window spread against the bounds, the spill bound of kept units beneath it, and where the reads of a failed taxon went |
+| `reason` | the outcome in words; a genus or higher taxon gives its reads, their mean identity, genes hit on a marker genome, chunk ratio, window spread or block ratio against the bounds, the spill bound of kept units beneath it, and where the reads of a failed taxon went |
 | `reported_as` | rank of the profile rows holding the taxon's reads, or `none` |
 | `final_reads`, `final_abundance` | columns 4 and 6 of the taxon's profile row; for a species, with its genome rows; `NA` for a genus whose reads are in the row of a unit labelled at that genus |
 
@@ -845,11 +845,13 @@ A candidate row is measured on its *evidence genome*, the genome holding most of
 | Amount | at least `200` reads | at least `10` genes hit (a read counts on every gene it covers) |
 | Genus row: mean identity | at least the species identity cutoff minus `0.09` | at least the species identity cutoff minus `0.09` |
 | Genus row: COEBR | at least `0.40` | at least `0.40` over the genes |
-| Row above genus: spread | reads in at least `50 %` of the genome's windows | COEBR of at least `0.40` over the genes |
+| Row above genus: spread | reads in at least `50 %` of the genome's windows, and a block ratio of at least `0.30` | COEBR of at least `0.40` over the genes |
 
 1. **Genus rows.** A read whose tie set lies in one genus is unique to it. The two kinds of reads unique to a genus are judged separately, never added together: the genus gets a row when its unique reads without a species-level match, or its unique reads of species not kept, pass the amount, mean identity and COEBR tests on their own, each on its own evidence genome. Once the genus has a row, its unique reads of both kinds join it, also those of a kind that failed or was too few to judge.
 2. **Ties between genera.** A read tied across several genera, at least one with a genus row, is shared by an EM over the genera with a row among all its candidates.
-3. **Lowest common ancestor rows.** The other reads go to the lowest common ancestor of their tie set, or the first taxon above it at family, order, class, phylum or domain rank. A taxon gets a row when the reads that reach it pass the amount and spread tests. Otherwise they move up one of these ranks, and they stay unexplained above domain.
+3. **Lowest common ancestor rows.** The other reads go to the lowest common ancestor of their tie set, or the first taxon above it at family, order, class, phylum or domain rank. A taxon gets a row when the reads that reach it pass the amount and spread tests (on a genome reference the window spread and the block ratio). Otherwise they move up one of these ranks, and they stay unexplained above domain.
+
+The *windows* of a genome are `min(100, n/5)` equal parts for its `n` reads; with fewer than 4 the spread is not measured and the row fails. The *block ratio* is the flexible chunk breadth (§7.4) with blocks 15 times as wide: the share of the genome within `15 √G` bases of the midpoint of each read, or of the first mate of a pair, clamped to its contig, over `1 − (1 − 1 / ⌊√G / 30⌋)^n`. A few scattered reads reach many windows, but reads piled in a few places of a large genome reach few blocks. Blocks end with their contig, so on a genome in contigs much shorter than `30 √G` bases, as many metagenome-assembled genomes are, a row above genus needs more reads.
 
 **Kept species on marker genes.** The marker genes of a kept species miss most of its genome and clip reads at their ends, and those reads land on relatives. A taxon holding kept species represented by marker genes therefore gets a row only when its reads number at least `0.15` times the reads of those species; otherwise its reads move up like those of any taxon without a row. For a genus this counts its unique reads of both kinds together, unlike the other tests. When the row's evidence genome is a genome reference, each read of those species counts as `placements(G) / Σ placements(L_i)` whole-genome reads for the declared size `G` of the marker genome the species is reported on and its genes of lengths `L_i` (§7.12), or as one read when that genome declares no size. A kept unit labelled at a genus or higher taxon bounds the row of that taxon too.
 
@@ -937,6 +939,8 @@ The estimate is taken over the rows of the profile, after every filter; a specie
 | distance of a genus row's mean identity below the species cutoff | `0.09` |
 | lowest COEBR of a genus row | `0.4` |
 | lowest window spread of a row above genus on a genome reference | `0.5` |
+| lowest block ratio of a row above genus on a genome reference | `0.3` |
+| block radius of the block ratio, in `√G` | `15` |
 | lowest COEBR of a row above genus on a marker genome | `0.4` |
 | share of the reads of kept species on marker genes that a row above them needs | `0.15` |
 | floor mapped bases of a short read | `50` |

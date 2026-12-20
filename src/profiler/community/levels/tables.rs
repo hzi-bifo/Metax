@@ -72,8 +72,8 @@
 //!   says that its references are labelled only at its rank, and, when named
 //!   units of its taxon explain its reads, which ones; a genus or higher taxon
 //!   gives its reads, their mean identity, genes hit on a marker genome, chunk
-//!   ratio or window spread against the bounds, the spill bound of kept units
-//!   beneath it, and where the reads of a failed taxon went);
+//!   ratio, window spread or block ratio against the bounds, the spill bound
+//!   of kept units beneath it, and where the reads of a failed taxon went);
 //! - `reported_as`: the rank of the profile rows holding the taxon's reads
 //!   (the unit's rank for its row and its strain rows), `none` when none;
 //! - `final_reads`, `final_abundance`: columns 4 and 6 of the taxon's profile
@@ -1424,6 +1424,7 @@ mod tests {
             fragments,
             coverage,
             spread,
+            blocks: Some(1.0),
             tied: Arc::from([genome]),
             whole_genome_scale: None,
         };
@@ -2062,7 +2063,7 @@ mod tests {
                 "passed",
                 "kept",
                 "kept: 320 reads: 100 tied across genera (most often Genus), 220 unique to genera without a genus \
-                 row; window spread 0.7000 >= 0.5",
+                 row; window spread 0.7000 >= 0.5, block ratio 1.0000 >= 0.3",
                 "family",
                 "10.00000",
             ],

@@ -1,6 +1,6 @@
 //! Database-wide inputs of the levels above species: the genome layout on
-//! which the window spread of fragments is measured, and the species
-//! represented only by marker genes.
+//! which the window spread and the block ratio of fragments are measured, and
+//! the species represented only by marker genes.
 //!
 //! A species that the coverage tests removed although its fragments cover its
 //! whole genome evenly, but too thinly for the amount test, is kept at species
@@ -9,7 +9,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::evidence::{EvidenceCoverage, PresenceInterval};
+use super::evidence::{
+    expected_chunk_breadth, merge_spans, ratio_or_nan, EvidenceCoverage, PresenceInterval,
+};
 use super::ProfileRank;
 
 /// Fewest fragments of a removed species reported at species for its even
@@ -29,13 +31,19 @@ const MAX_WINDOWS: usize = 100;
 const FRAGMENTS_PER_WINDOW: usize = 5;
 /// Below this many windows the spread is not measured, and the species fails.
 const MIN_WINDOWS: usize = 4;
+/// A block reaches this many flexible-chunk radii (`round(√G)` bases, at
+/// least one) either side of a read's midpoint: the flexible chunk widened
+/// this many times, `2 × BLOCK_RADII × √G` bases wide.
+const BLOCK_RADII: u64 = 15;
 
-/// Position of every reference within its genome, in database order, and the
-/// length of every genome. The window spread is measured on this coordinate.
+/// Position and length of every reference within its genome, in database
+/// order, and the length of every genome. The window spread is measured on
+/// this coordinate.
 #[derive(Debug)]
 pub(crate) struct GenomeLayout {
     offsets: Vec<u64>,
     lengths: Vec<u64>,
+    reference_lengths: Vec<u32>,
 }
 
 impl GenomeLayout {
@@ -44,6 +52,7 @@ impl GenomeLayout {
     pub(crate) fn new(references: impl IntoIterator<Item = (u32, u64)>) -> Self {
         let mut offsets = Vec::new();
         let mut lengths: Vec<u64> = Vec::new();
+        let mut reference_lengths = Vec::new();
         for (assembly, length) in references {
             let assembly = assembly as usize;
             if assembly >= lengths.len() {
@@ -51,8 +60,13 @@ impl GenomeLayout {
             }
             offsets.push(lengths[assembly]);
             lengths[assembly] += length;
+            reference_lengths.push(u32::try_from(length).unwrap_or(u32::MAX));
         }
-        Self { offsets, lengths }
+        Self {
+            offsets,
+            lengths,
+            reference_lengths,
+        }
     }
 
     /// Share of equal windows along the genome that hold the start of at least
@@ -75,6 +89,48 @@ impl GenomeLayout {
             hit |= 1u128 << window.min(windows - 1);
         }
         Some(f64::from(hit.count_ones()) / windows as f64)
+    }
+
+    /// Block ratio of `intervals` on a genome of `genome_size` bases, its
+    /// indexed length as for COEBR: the share of the genome that blocks of
+    /// [`BLOCK_RADII`] flexible-chunk radii either side of each interval's
+    /// midpoint reach, each clamped to its reference as the flexible chunk is,
+    /// over the share that as many blocks reach when they fall uniformly.
+    /// Reads piled in a few places of a large genome reach few blocks, however
+    /// many windows their scattered remainder touches.
+    pub(crate) fn block_ratio<'a>(
+        &self,
+        intervals: impl Iterator<Item = &'a PresenceInterval>,
+        genome_size: f64,
+    ) -> f64 {
+        let genome_size = genome_size.max(1.0);
+        let radius = BLOCK_RADII * (genome_size.sqrt().round() as u64).max(1);
+        let mut blocks = intervals
+            .map(|interval| {
+                let (start, end) = (u64::from(interval.span.0), u64::from(interval.span.1));
+                let midpoint = start + end.saturating_sub(start) / 2;
+                let reference_end =
+                    u64::from(self.reference_lengths[interval.reference_id as usize]) + 1;
+                let clamp = |position: u64| u32::try_from(position).unwrap_or(u32::MAX);
+                (
+                    interval.reference_id,
+                    (
+                        clamp(midpoint.saturating_sub(radius).max(1)),
+                        clamp((midpoint + radius).min(reference_end)),
+                    ),
+                )
+            })
+            .collect::<Vec<_>>();
+        let count = blocks.len() as f64;
+        merge_spans(&mut blocks);
+        let covered: u64 = blocks
+            .iter()
+            .map(|(_, (start, end))| u64::from(end - start))
+            .sum();
+        ratio_or_nan(
+            (covered as f64 / genome_size).min(1.0),
+            expected_chunk_breadth(genome_size, (2 * BLOCK_RADII) as f64, count),
+        )
     }
 }
 
@@ -300,5 +356,37 @@ mod tests {
         let end = vec![interval(0, 999_999); 1_000];
         assert_eq!(layout.window_spread(0, &end), Some(0.01));
         assert_eq!(layout.window_spread(7, &even), None);
+    }
+
+    #[test]
+    fn block_ratio_finds_reads_piled_in_few_places_that_the_window_spread_passes() {
+        // A 100 Mb genome: blocks of 300 kb (15 radii of 10 kb either side of a
+        // read's midpoint) in 333 bins.
+        let layout = GenomeLayout::new([(0, 100_000_000)]);
+        let genome = 100_000_000.0;
+        // 950 reads in one place and 50 every 2 Mb reach 51 of 100 windows, but
+        // their 51 blocks cover 15.3 % of the genome, where 1,000 random reads
+        // would cover 95.1 %.
+        let mut piled = vec![interval(0, 5_000_000); 950];
+        piled.extend((0..50).map(|i| interval(0, i * 2_000_000 + 1_000)));
+        assert_eq!(layout.window_spread(0, &piled), Some(0.51));
+        let ratio = layout.block_ratio(piled.iter(), genome);
+        assert!((0.15..0.17).contains(&ratio), "{ratio}");
+        // 1,000 reads every 100 kb: their blocks cover the whole genome.
+        let even = (0..1_000)
+            .map(|i| interval(0, i * 100_000 + 1))
+            .collect::<Vec<_>>();
+        let ratio = layout.block_ratio(even.iter(), genome);
+        assert!((1.05..1.06).contains(&ratio), "{ratio}");
+    }
+
+    #[test]
+    fn a_block_ends_with_its_reference() {
+        // A 1 Mb genome of a 1 kb and a 999 kb reference: a read in the middle of
+        // the short one has a 30 kb block, clamped to the reference's 1,000
+        // bases, against 1 of 33 bins that one random block would reach.
+        let layout = GenomeLayout::new([(0, 1_000), (0, 999_000)]);
+        let ratio = layout.block_ratio([interval(0, 400)].iter(), 1_000_000.0);
+        assert!((ratio - 0.033).abs() < 1e-12, "{ratio}");
     }
 }

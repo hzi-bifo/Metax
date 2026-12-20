@@ -53,10 +53,11 @@
 //!    their tie set's taxa, or the first taxon above it at family, order,
 //!    class, phylum or domain rank; a fragment with none below the root stays
 //!    unexplained. A taxon gets a row when the fragments that reach it meet
-//!    the amount and the evenness of their evidence model ([`taxon_failures`])
-//!    and reach the spill bound of the kept units beneath it; otherwise they
-//!    move to the next taxon above it at one of those ranks, and stay
-//!    unexplained above domain.
+//!    the amount and the evenness of their evidence model ([`taxon_failures`]:
+//!    on a genome reference their window spread and block ratio, on a marker
+//!    genome their chunk ratio over its genes) and reach the spill bound of
+//!    the kept units beneath it; otherwise they move to the next taxon above
+//!    it at one of those ranks, and stay unexplained above domain.
 //!
 //! A row's depth is that of the genome its fragments fit best as a set: the
 //! genome holding most of their best placements, on which the row's tests
@@ -129,8 +130,12 @@ pub(super) enum Amount {
 /// The evenness test of a row above genus.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Evenness {
-    /// Lowest share of the evidence genome's windows that the fragments reach.
-    Windows(f64),
+    /// Lowest share of the evidence genome's windows that the fragments reach,
+    /// and lowest block ratio of the fragments there
+    /// ([`GenomeLayout::block_ratio`]): a few scattered reads reach many
+    /// windows, but only reads spread over the genome reach the blocks that
+    /// random reads would.
+    Windows { spread: f64, blocks: f64 },
     /// Lowest chunk ratio (COEBR) of the fragments.
     ChunkRatio(f64),
 }
@@ -165,7 +170,10 @@ pub(super) const GENOME_ROWS: RowRules = RowRules {
     amount: Amount::Fragments(200),
     genus_identity_margin: 0.09,
     genus_min_chunk_ratio: 0.40,
-    above_genus: Evenness::Windows(0.50),
+    above_genus: Evenness::Windows {
+        spread: 0.50,
+        blocks: 0.30,
+    },
     spill_share: 0.0,
     spill_counted: SpillCounted::WholeGenome,
     depth: Depth::BasesOverLength,
@@ -457,7 +465,8 @@ struct Genera {
 }
 
 /// A candidate row's evidence: the model of its evidence genome, the number
-/// of fragments there, and their coverage and window spread on it; the
+/// of fragments there, and their coverage and window spread on it, and for a
+/// row above genus on a genome reference their block ratio there; the
 /// genomes holding as many of its fragments, by assembly id, the evidence
 /// genome first ([`Self::genome`]), over which its depth is averaged; and
 /// with the unclassified estimate, on a marker genome, the whole-genome
@@ -469,6 +478,7 @@ pub(super) struct Measured {
     pub(super) fragments: usize,
     pub(super) coverage: EvidenceCoverage,
     pub(super) spread: Option<f64>,
+    pub(super) blocks: Option<f64>,
     pub(super) tied: Arc<[u32]>,
     pub(super) whole_genome_scale: Option<f64>,
 }
@@ -501,6 +511,7 @@ pub(super) enum Failure {
     Identity { identity: f64, floor: f64 },
     ChunkRatio { ratio: f64, bound: f64 },
     Windows { spread: Option<f64>, bound: f64 },
+    Blocks { ratio: f64, bound: f64 },
     Spill { fragments: usize, bound: f64 },
 }
 
@@ -518,6 +529,7 @@ impl fmt::Display for Failure {
                 spread: Some(spread),
                 bound,
             } => write!(f, "window spread: {spread:.4} < {bound}"),
+            Self::Blocks { ratio, bound } => write!(f, "block ratio: {ratio:.4} < {bound}"),
             Self::Spill { fragments, bound } => write!(
                 f,
                 "spill of kept units beneath: {fragments} reads < {bound:.1}"
@@ -547,18 +559,29 @@ fn genus_failures(identity: f64, floor: f64, measured: &Measured) -> Vec<Failure
 }
 
 /// The tests a taxon above genus fails with the fragments that reach it: how
-/// they spread over the evidence genome, by its model.
+/// they spread over the evidence genome, by its model. A spread or block ratio
+/// that could not be measured fails.
 pub(super) fn taxon_failures(measured: &Measured) -> Vec<Failure> {
     match measured.rules().above_genus {
-        Evenness::Windows(bound) => measured
-            .spread
-            .is_none_or(|spread| spread < bound)
-            .then_some(Failure::Windows {
-                spread: measured.spread,
-                bound,
-            })
-            .into_iter()
-            .collect(),
+        Evenness::Windows {
+            spread: spread_bound,
+            blocks: block_bound,
+        } => {
+            let spread = measured.spread;
+            let ratio = measured.blocks.unwrap_or(f64::NAN);
+            let windows =
+                spread
+                    .is_none_or(|spread| spread < spread_bound)
+                    .then_some(Failure::Windows {
+                        spread,
+                        bound: spread_bound,
+                    });
+            let blocks = (ratio.is_nan() || ratio < block_bound).then_some(Failure::Blocks {
+                ratio,
+                bound: block_bound,
+            });
+            windows.into_iter().chain(blocks).collect()
+        }
         Evenness::ChunkRatio(bound) => chunk_ratio_failure(measured.coverage.coebr, bound)
             .into_iter()
             .collect(),
@@ -569,9 +592,10 @@ pub(super) fn taxon_failures(measured: &Measured) -> Vec<Failure> {
 /// words.
 pub(super) fn taxon_evidence(measured: &Measured) -> String {
     match measured.rules().above_genus {
-        Evenness::Windows(bound) => format!(
-            "window spread {:.4} >= {bound}",
-            measured.spread.unwrap_or(f64::NAN)
+        Evenness::Windows { spread, blocks } => format!(
+            "window spread {:.4} >= {spread}, block ratio {:.4} >= {blocks}",
+            measured.spread.unwrap_or(f64::NAN),
+            measured.blocks.unwrap_or(f64::NAN)
         ),
         Evenness::ChunkRatio(bound) => format!(
             "{} genes hit, chunk ratio {:.4} >= {bound}",
@@ -820,9 +844,30 @@ impl Placing<'_> {
             fragments: on_genome.len(),
             coverage,
             spread,
+            blocks: None,
             whole_genome_scale: self.whole_genome_scale(genome, &on_genome),
             tied: tied.into(),
         })
+    }
+
+    /// The block ratio of the fragments `list` on the evidence genome of
+    /// `measured`, when its rules test rows above genus by it; `None`
+    /// otherwise. Measured only for rows above genus, not genus candidates.
+    fn block_ratio(&self, measured: &Measured, list: &[u32]) -> Option<f64> {
+        let Evenness::Windows { .. } = measured.rules().above_genus else {
+            return None;
+        };
+        let genome = measured.genome();
+        let on_genome = list
+            .iter()
+            .map(|&i| &self.placed[i as usize])
+            .filter(|fragment| fragment.assembly == genome)
+            .map(|fragment| &fragment.interval);
+        Some(
+            self.level
+                .layout
+                .block_ratio(on_genome, self.genomes[&genome]),
+        )
     }
 
     /// The genomes holding most of the fragments `list`'s best placements, by
@@ -1162,6 +1207,10 @@ impl Placing<'_> {
             for taxid in here {
                 let (_, arrivals) = self.pending.remove(&taxid).expect("listed above");
                 let passed = self.measure(&arrivals.fragments).is_some_and(|measured| {
+                    let measured = Measured {
+                        blocks: self.block_ratio(&measured, &arrivals.fragments),
+                        ..measured
+                    };
                     let (spill, spill_failure) =
                         self.spill_test(taxid, &measured, arrivals.fragments.len());
                     let mut failures = taxon_failures(&measured);
@@ -1905,6 +1954,7 @@ mod tests {
                 ..EvidenceCoverage::default()
             },
             spread,
+            blocks: (model == Model::Genome).then_some(1.0),
             tied: Arc::from([7]),
             whole_genome_scale: None,
         }
@@ -1954,7 +2004,8 @@ mod tests {
 
     #[test]
     fn rows_above_genus_spread_over_windows_on_genomes_and_over_genes_on_marker_genomes() {
-        // A genome: the window spread decides, also when too few reads measure it.
+        // A genome: the window spread and the block ratio decide; the spread
+        // fails also when too few reads measure it.
         let genome = measured(Model::Genome, 300, None, 1.0, Some(0.4));
         assert_eq!(
             taxon_failures(&genome),
@@ -1968,6 +2019,37 @@ mod tests {
             taxon_failures(&unmeasured)[0].to_string(),
             "window spread: too few reads to measure"
         );
+        // Reads reaching enough windows must also reach enough blocks; a block
+        // ratio not measured fails.
+        let piled = Measured {
+            blocks: Some(0.2),
+            ..measured(Model::Genome, 300, None, 1.0, Some(0.9))
+        };
+        assert_eq!(
+            taxon_failures(&piled),
+            [Failure::Blocks {
+                ratio: 0.2,
+                bound: 0.3
+            }]
+        );
+        assert_eq!(
+            taxon_failures(&piled)[0].to_string(),
+            "block ratio: 0.2000 < 0.3"
+        );
+        let even = measured(Model::Genome, 300, None, 1.0, Some(0.9));
+        assert!(taxon_failures(&even).is_empty());
+        assert_eq!(
+            taxon_evidence(&even),
+            "window spread 0.9000 >= 0.5, block ratio 1.0000 >= 0.3"
+        );
+        let blocks_unmeasured = Measured {
+            blocks: None,
+            ..even
+        };
+        assert!(matches!(
+            taxon_failures(&blocks_unmeasured)[..],
+            [Failure::Blocks { ratio, .. }] if ratio.is_nan()
+        ));
         // A marker genome: the chunk ratio over its genes decides; windows play no part.
         let marker = measured(Model::Markers, 30, Some(15), 0.8, None);
         assert!(taxon_failures(&marker).is_empty());
@@ -2004,7 +2086,7 @@ mod tests {
         let found = Setup::genomes(Vec::new(), reads(&[(1001, 1, 0.99)], 199, true)).place();
         assert!(found.rows.is_empty() && found.genera.is_empty());
         assert_eq!(found.unexplained, 199);
-        // Reads in one place: the chunk ratio fails, and the family's window spread too.
+        // Reads in one place: the chunk ratio fails, and the family's window spread and block ratio too.
         let found = Setup::genomes(Vec::new(), reads(&[(1001, 1, 0.99)], 250, false)).place();
         assert!(found.rows.is_empty());
         assert!(
@@ -2181,8 +2263,8 @@ mod tests {
 
     #[test]
     fn reads_of_a_taxon_without_a_row_move_up_rank_by_rank() {
-        // Clustered reads tied across genera 100 and 101: family 40 fails its window spread, and so does every
-        // rank above it; the reads stay unexplained above the domain.
+        // Clustered reads tied across genera 100 and 101: family 40 fails its window spread and its block ratio,
+        // and so does every rank above it; the reads stay unexplained above the domain.
         let found = Setup::genomes(
             Vec::new(),
             reads(&[(1001, 1, 0.99), (1011, 11, 0.99)], 250, false),
@@ -2204,9 +2286,13 @@ mod tests {
                 (2, Rank::Domain, 250, 250),
             ]
         );
-        assert!(
-            matches!(found.taxa[0].failures[..], [Failure::Windows { spread: Some(spread), bound }] if spread < bound && bound == 0.5)
-        );
+        assert!(matches!(
+            found.taxa[0].failures[..],
+            [
+                Failure::Windows { spread: Some(spread), bound: spread_bound },
+                Failure::Blocks { ratio, bound: block_bound },
+            ] if spread < spread_bound && spread_bound == 0.5 && ratio < block_bound && block_bound == 0.3
+        ));
         assert_eq!(found.unexplained, 250);
         assert!(found.end_of(40).is_none());
         // 150 tied reads at family 40 and 100 at family 41 are too few for either; together they make the
