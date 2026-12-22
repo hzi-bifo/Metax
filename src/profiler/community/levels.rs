@@ -1056,6 +1056,11 @@ impl Run<'_> {
                 }),
                 self.names.lineages,
             );
+            let kept_lineages = species
+                .best_fit
+                .keys()
+                .flat_map(|&taxid| self.names.lineages.ancestors(taxid))
+                .collect();
             let level = higher::Level {
                 data,
                 tests: &species.tests,
@@ -1065,6 +1070,7 @@ impl Run<'_> {
                 em: self.em,
                 keep_shares: self.keep_shares,
                 spill_bounds: &spill_bounds,
+                kept_lineages: &kept_lineages,
             };
             let found = higher::place(&level, self.names.lineages);
             let genus_rows = found

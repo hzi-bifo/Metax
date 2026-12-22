@@ -1093,7 +1093,7 @@ Two kinds of reads come here:
 
 A read's *tie set* holds the taxa whose placements lie within the tie margin of its best one.
 
-A candidate row is measured on its *evidence genome*, the genome holding most of its reads' best placements, with that genome's model (§7.4), and its tests depend on the model:
+A candidate row is measured on its *evidence genome*, the genome that most of its reads fit with their fewest errors. A read that fits several genomes equally well counts on each of them, so the result does not depend on how the taxa are numbered. When equally many reads fit several genomes so, the one with the nearest kept relative is taken, as related taxa tend to occur together: a genome whose own species is kept first, then one with a kept species in its genus, its family and so on up to its domain; then the first in the database. The row is measured with that genome's model (§7.4), and its tests depend on the model:
 
 | Test | Evidence on a genome reference | Evidence on a marker genome |
 | --- | --- | --- |
@@ -1110,7 +1110,7 @@ The *windows* of a genome are `min(100, n/5)` equal parts for its `n` reads; wit
 
 **Kept species on marker genes.** The marker genes of a kept species miss most of its genome and clip reads at their ends, and those reads land on relatives. A taxon holding kept species represented by marker genes therefore gets a row only when its reads number at least `0.15` times the reads of those species; otherwise its reads move up like those of any taxon without a row. For a genus this counts its unique reads of both kinds together, unlike the other tests. When the row's evidence genome is a genome reference, each read of those species counts as `placements(G) / Σ placements(L_i)` whole-genome reads for the declared size `G` of the marker genome the species is reported on and its genes of lengths `L_i` (§7.12), or as one read when that genome declares no size. A kept unit labelled at a genus or higher taxon bounds the row of that taxon too.
 
-A row's depth is that of its evidence genome; for a genus row, that genome comes from the unique reads of the kind its row shows, the passing kind with most of them. On a genome reference it is the bases of all its reads, for a pair those of the first mate, over the indexed length; on a marker genome each read adds its length, for a pair that of its first mate, on every gene it covers over the placements of the genes, as for a species (§7.11). Genomes tied exactly on that number share the depth.
+A row's depth is that of its evidence genome; for a genus row, that genome comes from the unique reads of the kind its row shows, the passing kind with most of them. On a genome reference it is the bases of all its reads, for a pair those of the first mate, over the indexed length; on a marker genome each read adds its length, for a pair that of its first mate, on every gene it covers over the placements of the genes, as for a species (§7.11). Genomes that equally many of the reads fit share the depth: it is the mean over them.
 
 **Noisy long reads.** A read without a species-level match whose best match, or one tied with it, is a kept species counts for that species and does not go above species. `--strict-coverage` turns this off.
 

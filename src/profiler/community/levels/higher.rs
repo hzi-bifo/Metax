@@ -16,8 +16,12 @@
 //! within the tie margin of its best one.
 //!
 //! A candidate row's fragments are measured on the genome they fit best as a
-//! set, its evidence genome: the genome holding most of their best
-//! placements. Its tests come from that genome's evidence model, as the
+//! set, its evidence genome: the genome that most of them fit with their
+//! fewest errors. A fragment that fits several genomes equally well counts on
+//! each of them, so that the numbering of the taxa decides nothing. Of
+//! genomes that equally many fragments fit so, it is the one with the nearest
+//! kept relative ([`Placing::nearest_kept`]), as related taxa tend to occur
+//! together, then the first in the database. Its tests come from that genome's evidence model, as the
 //! species tests do ([`RowRules`]): [`GENOME_ROWS`] for a genome reference,
 //! [`MARKER_ROWS`] for a genome represented by marker genes, whose genes stand
 //! for its chunks and on which a fragment counts on every gene it covers.
@@ -59,8 +63,7 @@
 //!    the kept units beneath it; otherwise they move to the next taxon above
 //!    it at one of those ranks, and stay unexplained above domain.
 //!
-//! A row's depth is that of the genome its fragments fit best as a set: the
-//! genome holding most of their best placements, on which the row's tests
+//! A row's depth is that of its evidence genome, on which the row's tests
 //! measure them (for a genus row, the unique fragments of the kind its row
 //! shows). On a genome reference it is the first-read bases of all its
 //! fragments over the genome's indexed length; on a marker genome, as for a
@@ -72,14 +75,14 @@
 //! estimate, as a species row does.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
 
 use super::{
-    best_tied, fold_candidates, fragment_depth, placement_identity, ranked, share_reads_after,
-    CoverageTests, EmSettings, Fragment,
+    best_tied, candidate_errors, fold_candidates, fragment_depth, longest_alignment,
+    placement_identity, ranked, share_reads_after, CoverageTests, EmSettings, Fragment,
 };
 use crate::profiler::community::MappingData;
 use crate::profiler::evidence::{
@@ -413,6 +416,8 @@ pub(super) struct Level<'a> {
     /// The fragments of the kept units of each taxon that may land on
     /// relatives ([`spill_bounds`]).
     pub(super) spill_bounds: &'a HashMap<u32, SpillBound>,
+    /// The kept units and every taxon above them.
+    pub(super) kept_lineages: &'a HashSet<u32>,
 }
 
 impl Level<'_> {
@@ -431,29 +436,44 @@ impl Level<'_> {
 }
 
 /// A fragment of the level: its read, its kind, its tie set (an index into
-/// the level's tie sets), its best placement's genome, identity, first read's
-/// mapped bases, read length and interval, and its hits on further marker
-/// genes of that genome (a range of the level's gene hits).
+/// the level's tie sets), the identity, first read's mapped bases and read
+/// length of its best placement, and its placements with the fewest errors,
+/// one per genome (a range of the level's placements), the best first.
 struct Placed {
     read: usize,
     kind: Kind,
     ties: u32,
-    assembly: u32,
     identity: f32,
     bases: f32,
     read_len: u32,
+    placements: Range<u32>,
+}
+
+/// A genome holding a placement: its indexed length, and the taxon (species, or
+/// unit labelled above species) it belongs to.
+struct GenomeOf {
+    length: f64,
+    taxid: u32,
+}
+
+/// A placement of a fragment with its fewest errors: its genome, its interval
+/// there, and the fragment's hits on further marker genes of the genome (a
+/// range of the level's gene hits).
+struct Placement {
+    assembly: u32,
     interval: PresenceInterval,
     gene_hits: Range<u32>,
 }
 
-/// The level's fragments, their distinct tie sets (taxa by taxid), the
-/// indexed length of each genome holding a best placement, and the fragments'
-/// hits on further marker genes.
+/// The level's fragments, their distinct tie sets (taxa by taxid), their
+/// placements, the genomes holding them, and the fragments' hits on further
+/// marker genes.
 #[derive(Default)]
 struct Collected {
     placed: Vec<Placed>,
+    placements: Vec<Placement>,
     sets: Vec<Vec<u32>>,
-    genomes: HashMap<u32, f64>,
+    genomes: HashMap<u32, GenomeOf>,
     gene_hits: Vec<PresenceInterval>,
 }
 
@@ -467,8 +487,8 @@ struct Genera {
 /// A candidate row's evidence: the model of its evidence genome, the number
 /// of fragments there, and their coverage and window spread on it, and for a
 /// row above genus on a genome reference their block ratio there; the
-/// genomes holding as many of its fragments, by assembly id, the evidence
-/// genome first ([`Self::genome`]), over which its depth is averaged; and
+/// genomes holding as many of its fragments, the evidence genome first
+/// ([`Self::genome`]), over which its depth is averaged; and
 /// with the unclassified estimate, on a marker genome, the whole-genome
 /// fragments that each of its fragments there stands for, when the genome
 /// declares its size.
@@ -489,8 +509,7 @@ impl Measured {
         self.model.rules()
     }
 
-    /// Its evidence genome: the fewest assembly id among the genomes holding
-    /// most of its fragments.
+    /// Its evidence genome ([`Placing::evidence_genome`]).
     pub(super) fn genome(&self) -> u32 {
         self.tied[0]
     }
@@ -728,6 +747,7 @@ struct Arrivals {
 pub(super) fn place(level: &Level, lineages: &Lineages) -> HigherLevels {
     let Collected {
         placed,
+        placements,
         sets,
         genomes,
         gene_hits,
@@ -740,6 +760,7 @@ pub(super) fn place(level: &Level, lineages: &Lineages) -> HigherLevels {
         level,
         lineages,
         placed: &placed,
+        placements: &placements,
         gene_hits: &gene_hits,
         sets: &sets,
         genera: &genera,
@@ -809,10 +830,11 @@ struct Placing<'p> {
     level: &'p Level<'p>,
     lineages: &'p Lineages<'p>,
     placed: &'p [Placed],
+    placements: &'p [Placement],
     gene_hits: &'p [PresenceInterval],
     sets: &'p [Vec<u32>],
     genera: &'p [Genera],
-    genomes: &'p HashMap<u32, f64>,
+    genomes: &'p HashMap<u32, GenomeOf>,
     /// The fewest fragments a candidate row needs ([`Model::fewest_fragments`]).
     fewest_fragments: usize,
     destination: Vec<Destination>,
@@ -860,22 +882,57 @@ impl Placing<'_> {
         let genome = measured.genome();
         let on_genome = list
             .iter()
-            .map(|&i| &self.placed[i as usize])
-            .filter(|fragment| fragment.assembly == genome)
-            .map(|fragment| &fragment.interval);
+            .filter_map(|&i| self.placement_on(&self.placed[i as usize], genome))
+            .map(|placement| &placement.interval);
         Some(
             self.level
                 .layout
-                .block_ratio(on_genome, self.genomes[&genome]),
+                .block_ratio(on_genome, self.genomes[&genome].length),
         )
     }
 
-    /// The genomes holding most of the fragments `list`'s best placements, by
-    /// assembly id, the evidence genome first, and the fragments there.
-    fn evidence_genome(&self, list: &[u32]) -> (Vec<u32>, Vec<&Placed>) {
+    /// The placements of `fragment` with its fewest errors, the best first.
+    fn placements_of(&self, fragment: &Placed) -> &[Placement] {
+        &self.placements[fragment.placements.start as usize..fragment.placements.end as usize]
+    }
+
+    /// The placement of `fragment` with its fewest errors on genome `genome`.
+    fn placement_on(&self, fragment: &Placed, genome: u32) -> Option<&Placement> {
+        self.placements_of(fragment)
+            .iter()
+            .find(|placement| placement.assembly == genome)
+    }
+
+    /// How near the nearest kept relative of genome `genome` is: 0 when its
+    /// own unit is kept, 1 when a kept unit lies in its genus, then one more
+    /// for each of family, order, class, phylum and domain rank; the most when
+    /// there is none.
+    fn nearest_kept(&self, genome: u32) -> u8 {
+        let taxid = self.genomes[&genome].taxid;
+        let kept = self.level.kept_lineages;
+        self.lineages
+            .of(taxid)
+            .iter()
+            .filter(|(ancestor, _)| kept.contains(ancestor))
+            .find_map(|&(ancestor, rank)| match rank {
+                _ if ancestor == taxid => Some(0),
+                Some(rank) => Some(1 + rank as u8),
+                None => None,
+            })
+            .unwrap_or(u8::MAX)
+    }
+
+    /// The genomes that most of the fragments `list` fit with their fewest
+    /// errors, the evidence genome first: the one with the nearest kept
+    /// relative ([`Self::nearest_kept`]), then by assembly id; and the
+    /// fragments there with their placements. A fragment counts on every
+    /// genome it fits so.
+    fn evidence_genome(&self, list: &[u32]) -> (Vec<u32>, Vec<(&Placed, &Placement)>) {
         let mut counts: HashMap<u32, usize> = HashMap::new();
         for &i in list {
-            *counts.entry(self.placed[i as usize].assembly).or_default() += 1;
+            for placement in self.placements_of(&self.placed[i as usize]) {
+                *counts.entry(placement.assembly).or_default() += 1;
+            }
         }
         let most = counts
             .values()
@@ -887,11 +944,15 @@ impl Placing<'_> {
             .filter(|&(_, n)| n == most)
             .map(|(id, _)| id)
             .collect::<Vec<_>>();
-        tied.sort_unstable();
+        if tied.len() > 1 {
+            tied.sort_unstable_by_key(|&genome| (self.nearest_kept(genome), genome));
+        }
         let on_genome = list
             .iter()
-            .map(|&i| &self.placed[i as usize])
-            .filter(|fragment| fragment.assembly == tied[0])
+            .filter_map(|&i| {
+                let fragment = &self.placed[i as usize];
+                Some((fragment, self.placement_on(fragment, tied[0])?))
+            })
             .collect();
         (tied, on_genome)
     }
@@ -900,15 +961,15 @@ impl Placing<'_> {
     /// can meet `amount`. The genes hit can be no more than the genes the
     /// fragments cover, which spares measuring the coverage of most
     /// candidates.
-    fn may_meet(&self, amount: Amount, list: &[u32], on_genome: &[&Placed]) -> bool {
+    fn may_meet(&self, amount: Amount, list: &[u32], on_genome: &[(&Placed, &Placement)]) -> bool {
         match amount {
             Amount::Fragments(fewest) => list.len() >= fewest,
             Amount::Genes(fewest) => {
                 let mut genes = on_genome
                     .iter()
-                    .flat_map(|fragment| {
-                        std::iter::once(fragment.interval.reference_id)
-                            .chain(self.hits_of(fragment).iter().map(|hit| hit.reference_id))
+                    .flat_map(|(_, placement)| {
+                        std::iter::once(placement.interval.reference_id)
+                            .chain(self.hits_of(placement).iter().map(|hit| hit.reference_id))
                     })
                     .collect::<Vec<_>>();
                 genes.sort_unstable();
@@ -921,19 +982,23 @@ impl Placing<'_> {
     /// The coverage of the fragments `on_genome` on genome `genome`, a
     /// fragment counting on every further marker gene it covers, and the
     /// window spread of their placements.
-    fn coverage(&self, genome: u32, on_genome: &[&Placed]) -> (EvidenceCoverage, Option<f64>) {
+    fn coverage(
+        &self,
+        genome: u32,
+        on_genome: &[(&Placed, &Placement)],
+    ) -> (EvidenceCoverage, Option<f64>) {
         let mut assembly = PresenceAssembly {
-            asm_len: self.genomes[&genome],
+            asm_len: self.genomes[&genome].length,
             count: on_genome.len() as u64,
             intervals: Vec::with_capacity(on_genome.len()),
             ..PresenceAssembly::default()
         };
-        for fragment in on_genome {
-            assembly.add_interval(fragment.interval);
+        for (_, placement) in on_genome {
+            assembly.add_interval(placement.interval);
         }
         let spread = self.level.layout.window_spread(genome, &assembly.intervals);
-        for fragment in on_genome {
-            let hits = self.hits_of(fragment);
+        for (_, placement) in on_genome {
+            let hits = self.hits_of(placement);
             assembly.other_gene_hits += hits.len() as u64;
             for &hit in hits {
                 assembly.add_interval(hit);
@@ -950,21 +1015,21 @@ impl Placing<'_> {
     /// each read over their number. `None` without the estimate, for a genome
     /// without marker genes or a declared size, or without a gene that can
     /// hold a read.
-    fn whole_genome_scale(&self, genome: u32, on_genome: &[&Placed]) -> Option<f64> {
+    fn whole_genome_scale(&self, genome: u32, on_genome: &[(&Placed, &Placement)]) -> Option<f64> {
         let data = self.level.data;
         data.unclassified_species.as_ref()?;
         let markers = data.marker_model.as_deref()?;
         let size = markers.declared_size(genome)?;
         let mut reads = GenomeReads::default();
         if !self.level.long_reads() {
-            for fragment in on_genome {
-                reads.add_fragment(1 + fragment.gene_hits.len() as u32);
+            for (_, placement) in on_genome {
+                reads.add_fragment(1 + placement.gene_hits.len() as u32);
             }
             return Some(reads.short_read_scale(markers.genome_scale(genome, size)?));
         }
-        for fragment in on_genome {
-            let genes = std::iter::once(fragment.interval.reference_id)
-                .chain(self.hits_of(fragment).iter().map(|hit| hit.reference_id));
+        for (fragment, placement) in on_genome {
+            let genes = std::iter::once(placement.interval.reference_id)
+                .chain(self.hits_of(placement).iter().map(|hit| hit.reference_id));
             if let Some((hits, per_hit)) =
                 markers.whole_genome_reads(genome, fragment.read_len, genes)
             {
@@ -974,9 +1039,10 @@ impl Placing<'_> {
         reads.whole_genome_per_read(size)
     }
 
-    /// The hits of `fragment` on further marker genes.
-    fn hits_of(&self, fragment: &Placed) -> &[PresenceInterval] {
-        &self.gene_hits[fragment.gene_hits.start as usize..fragment.gene_hits.end as usize]
+    /// The hits of a fragment on further marker genes of the genome of its
+    /// `placement`.
+    fn hits_of(&self, placement: &Placement) -> &[PresenceInterval] {
+        &self.gene_hits[placement.gene_hits.start as usize..placement.gene_hits.end as usize]
     }
 
     /// What `fragment` adds to the depth of a row measured as `measured`,
@@ -989,11 +1055,14 @@ impl Placing<'_> {
             Depth::BasesOverLength => bases,
             Depth::OfEachFragment => {
                 let markers = self.level.data.marker_model.as_deref();
-                let genes = 1 + fragment.gene_hits.len() as u32;
+                let placement = self
+                    .placement_on(fragment, measured.genome())
+                    .unwrap_or(&self.placements_of(fragment)[0]);
+                let genes = 1 + placement.gene_hits.len() as u32;
                 let tied = &measured.tied;
                 tied.iter()
                     .map(|&genome| {
-                        let at = (genome, self.genomes[&genome]);
+                        let at = (genome, self.genomes[&genome].length);
                         fragment_depth(markers, at, fragment.read_len, genes, bases)
                     })
                     .sum::<f64>()
@@ -1320,7 +1389,7 @@ impl Placing<'_> {
     fn depth_length(&self, tied: &[u32]) -> f64 {
         let mut lengths = tied
             .iter()
-            .map(|id| self.genomes[id].max(1.0))
+            .map(|id| self.genomes[id].length.max(1.0))
             .collect::<Vec<_>>();
         match lengths[..] {
             [length] => length,
@@ -1397,7 +1466,8 @@ fn share_tied(
 }
 
 /// Build the level's fragments: each read of both kinds with its tie set
-/// ([`tie_set`]) and best placement ([`ranked`]).
+/// ([`tie_set`]) and its placements with the fewest errors ([`ranked`]), the
+/// first in the mapping output, its best, before the others.
 fn collect(level: &Level) -> Collected {
     let mut index: HashMap<Vec<u32>, u32> = HashMap::new();
     let mut found = Collected::default();
@@ -1411,38 +1481,58 @@ fn collect(level: &Level) -> Collected {
             reads,
             |&read| read,
             |_, candidates| {
-                ranked(candidates, policy.mode).map(|(ranked, best)| {
-                    let hits = best
-                        .other_gene_hits
-                        .iter()
-                        .filter(|hit| hit.assembly_id == best.best.assembly_id)
-                        .map(|hit| hit.interval)
-                        .collect::<Vec<_>>();
-                    (tie_set(&ranked), best.best, hits)
-                })
+                let (ranked, _) = ranked(candidates, policy.mode)?;
+                let longest = longest_alignment(candidates.iter().map(|c| &c.best));
+                let fewest = ranked[0].1;
+                let mut best = candidates
+                    .iter()
+                    .flat_map(|candidate| candidate.placements.iter().map(move |p| (p, candidate)))
+                    .filter(|(placement, _)| candidate_errors(placement, longest) <= fewest)
+                    .map(|(placement, candidate)| {
+                        let hits = candidate
+                            .other_gene_hits
+                            .iter()
+                            .filter(|hit| hit.assembly_id == placement.assembly_id)
+                            .map(|hit| hit.interval)
+                            .collect::<Vec<_>>();
+                        (*placement, hits)
+                    })
+                    .collect::<Vec<_>>();
+                best.sort_by_key(|(placement, _)| (placement.input_order, placement.reference_id));
+                Some((tie_set(&ranked), best))
             },
             |&read, result| {
-                let Some((taxa, best, hits)) = result else {
+                let Some((taxa, placements)) = result else {
                     return;
                 };
                 let next = index.len() as u32;
                 let ties = *index.entry(taxa).or_insert(next);
-                found
-                    .genomes
-                    .entry(best.assembly_id)
-                    .or_insert(best.asm_len);
-                let first_hit = found.gene_hits.len() as u32;
-                found.gene_hits.extend(hits);
+                let best = placements[0].0;
+                let first = found.placements.len() as u32;
+                for (placement, hits) in placements {
+                    found
+                        .genomes
+                        .entry(placement.assembly_id)
+                        .or_insert(GenomeOf {
+                            length: placement.asm_len,
+                            taxid: placement.taxid,
+                        });
+                    let first_hit = found.gene_hits.len() as u32;
+                    found.gene_hits.extend(hits);
+                    found.placements.push(Placement {
+                        assembly: placement.assembly_id,
+                        interval: PresenceInterval::from(&placement),
+                        gene_hits: first_hit..found.gene_hits.len() as u32,
+                    });
+                }
                 found.placed.push(Placed {
                     read,
                     kind,
                     ties,
-                    assembly: best.assembly_id,
                     identity: placement_identity(&best) as f32,
                     bases: best.r1_mapped as f32,
                     read_len: best.read_len,
-                    interval: PresenceInterval::from(&best),
-                    gene_hits: first_hit..found.gene_hits.len() as u32,
+                    placements: first..found.placements.len() as u32,
                 });
             },
         );
@@ -1495,8 +1585,6 @@ fn most_listed(sets: &HashMap<u32, usize>, genera: &[Genera]) -> Vec<u32> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-
     use super::super::test_fixtures::{data, row};
     use super::*;
     use crate::profiler::evidence::{CandidateScratch, EvidenceAlignment, EvidenceMode};
@@ -1591,13 +1679,14 @@ mod tests {
     /// A test's level: reads without a species-level match (`below`, at the floor identity 0.80) and of species
     /// not kept (`not_kept`, at the species identity 0.95), on genome references (genome 5 of 100 kb, the others of
     /// 1 Mb) or, with a marker model, on marker genome 60 with the unclassified estimate; with the spill bounds
-    /// `spill_bounds`.
+    /// `spill_bounds` and beside the kept units `kept`.
     #[derive(Default)]
     struct Setup {
         below: Vec<Vec<EvidenceAlignment>>,
         not_kept: Vec<Vec<EvidenceAlignment>>,
         markers: Option<Arc<MarkerModel>>,
         spill_bounds: HashMap<u32, SpillBound>,
+        kept: Vec<u32>,
     }
 
     impl Setup {
@@ -1626,6 +1715,14 @@ mod tests {
         fn beside(self, spill_bounds: HashMap<u32, SpillBound>) -> Self {
             Self {
                 spill_bounds,
+                ..self
+            }
+        }
+
+        /// Beside the kept units `kept`.
+        fn with_kept(self, kept: &[u32]) -> Self {
+            Self {
+                kept: kept.to_vec(),
                 ..self
             }
         }
@@ -1662,6 +1759,12 @@ mod tests {
                 )
             };
             let taxonomy = taxonomy();
+            let lineages = Lineages::new(&taxonomy);
+            let kept_lineages = self
+                .kept
+                .iter()
+                .flat_map(|&taxid| lineages.ancestors(taxid))
+                .collect();
             let level = Level {
                 data: &data,
                 tests: &tests,
@@ -1674,8 +1777,9 @@ mod tests {
                 },
                 keep_shares: true,
                 spill_bounds: &self.spill_bounds,
+                kept_lineages: &kept_lineages,
             };
-            f(&level, &Lineages::new(&taxonomy))
+            f(&level, &lineages)
         }
 
         /// The level's rows and candidates ([`place`]).
@@ -1841,21 +1945,37 @@ mod tests {
                 read: i as usize,
                 kind: Kind::NotKept,
                 ties: 0,
-                assembly: 60,
                 identity: 0.99,
                 bases: 100.0,
                 read_len: 100,
-                interval: interval(i + 1),
-                gene_hits: 2 * i..2 * i + 2,
+                placements: i..i + 1,
             })
             .collect::<Vec<_>>();
+        // The placements with the further genes, then without.
+        let placements = |further: u32| {
+            (0..4u32)
+                .map(|i| Placement {
+                    assembly: 60,
+                    interval: interval(i + 1),
+                    gene_hits: further * i..further * (i + 1),
+                })
+                .collect::<Vec<_>>()
+        };
+        let (with_further, alone) = (placements(2), placements(0));
         let gene_hits = (5..=12).map(interval).collect::<Vec<_>>();
-        let genomes = HashMap::from([(60, 40_000.0)]);
+        let genomes = HashMap::from([(
+            60,
+            GenomeOf {
+                length: 40_000.0,
+                taxid: 1001,
+            },
+        )]);
         Setup::markers(Vec::new()).with_level(|level, lineages| {
             let placing = Placing {
                 level,
                 lineages,
                 placed: &placed,
+                placements: &with_further,
                 gene_hits: &gene_hits,
                 sets: &[],
                 genera: &[],
@@ -1869,16 +1989,8 @@ mod tests {
             assert_eq!(measured.coverage.marker_genes_hit, Some(12));
             assert_eq!(measured.fragments, 4);
             // Without the further genes the four reads hit 4 genes, too few to be judged.
-            let alone = placed
-                .iter()
-                .map(|fragment| Placed {
-                    gene_hits: 0..0,
-                    interval: fragment.interval,
-                    ..*fragment
-                })
-                .collect::<Vec<_>>();
             let placing = Placing {
-                placed: &alone,
+                placements: &alone,
                 ..placing
             };
             assert!(placing.measure(&[0, 1, 2, 3]).is_none());
@@ -2325,15 +2437,57 @@ mod tests {
         // The unclassified estimate counts the reads of a row on a genome reference as they are.
         assert_eq!(found.rows[0].measured.unclassified_scale(), None);
         assert!((depth(&found) - 250.0 * 100.0 / 1e6).abs() < 1e-12);
-        // Reads tied across genera 100 and 101, 125 best on genome 5 (100 kb) and 125 on genome 6 (1 Mb): family
-        // 40 is measured on genome 5 and its depth is the mean of the depths over the two genomes.
+        // Reads tied across genera 100 and 101, 125 on genomes 5 (100 kb) and 11 (1 Mb) and 125 on genomes 6 and 12
+        // (1 Mb): family 40 is measured on genome 5 and its depth is the mean of the depths over the four genomes.
         let mut across = (0..125)
             .map(|i| read_small(&[(1001, 5, 0.99), (1011, 11, 0.99)], i * 790))
             .collect::<Vec<_>>();
-        across.extend(reads(&[(1001, 6, 0.99), (1011, 11, 0.99)], 125, true));
+        across.extend(reads(&[(1001, 6, 0.99), (1011, 12, 0.99)], 125, true));
         let found = Setup::genomes(Vec::new(), across).place();
         assert_eq!(rows(&found), [(40, Rank::Family, 250.0)]);
         assert_eq!(found.rows[0].measured.genome(), 5);
-        assert!((depth(&found) - 250.0 * 100.0 * (1.0 / 1e5 + 1.0 / 1e6) / 2.0).abs() < 1e-12);
+        assert!((depth(&found) - 250.0 * 100.0 * (1.0 / 1e5 + 3.0 / 1e6) / 4.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_read_counts_on_every_genome_it_fits_equally_well() {
+        // 150 reads fit genomes 1 and 11 equally well and 100 more fit genomes 3 and 11: genome 11 holds all 250 and
+        // is the evidence genome of family 40, whether its species has the higher taxid or the lower.
+        for (others, species) in [(1001, 1011), (1011, 1001)] {
+            let mut across = reads(&[(others, 1, 0.99), (species, 11, 0.99)], 150, true);
+            across.extend(reads(&[(others, 3, 0.99), (species, 11, 0.99)], 100, true));
+            let found = Setup::genomes(Vec::new(), across).place();
+            assert_eq!(rows(&found), [(40, Rank::Family, 250.0)]);
+            let measured = &found.rows[0].measured;
+            assert_eq!((&measured.tied[..], measured.fragments), (&[11][..], 250));
+        }
+        // A read with one more error on a genome does not count there.
+        let worse = reads(&[(1001, 1, 0.98), (1011, 11, 0.99)], 250, true);
+        let found = Setup::genomes(Vec::new(), worse).place();
+        assert!(found
+            .taxa
+            .iter()
+            .all(|taxon| taxon.measured.tied[..] == [11]));
+    }
+
+    #[test]
+    fn of_equal_genomes_the_one_with_the_nearest_kept_relative_is_the_evidence() {
+        // 250 reads fit genome 1 (species 1001, genus 100) and genome 11 (species 1011, genus 101) equally well.
+        let evidence = |kept: &[u32]| {
+            let across = reads(&[(1001, 1, 0.99), (1011, 11, 0.99)], 250, true);
+            let found = Setup::genomes(Vec::new(), across).with_kept(kept).place();
+            assert_eq!(rows(&found), [(40, Rank::Family, 250.0)]);
+            found.rows[0].measured.tied.to_vec()
+        };
+        // Without a kept relative, or with one as near to both, the first genome of the database.
+        assert_eq!(evidence(&[]), [1, 11]);
+        assert_eq!(evidence(&[1021]), [1, 11]);
+        // Species 1011 itself kept, or a unit labelled at its genus.
+        assert_eq!(evidence(&[1011]), [11, 1]);
+        assert_eq!(evidence(&[101]), [11, 1]);
+        // A species of genus 100 beside one of another family: genome 1.
+        assert_eq!(evidence(&[1002, 1021]), [1, 11]);
+        // The species itself is nearer than a species of the genus.
+        assert_eq!(evidence(&[1002, 1011]), [11, 1]);
     }
 }
