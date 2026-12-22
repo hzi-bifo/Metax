@@ -5,7 +5,7 @@ use std::path::Path;
 
 use anyhow::{bail, Context, Result};
 
-use crate::db::{database_directory, DatabaseMetadata, ReferenceType};
+use crate::db::{database_directory, DatabaseMetadata};
 use crate::taxonomy::{
     TaxonomyRecord, DATABASE_TAXDMP_ARCHIVE, DATABASE_TAXDMP_DIR, TAXONOMY_RECORD_FILE,
 };
@@ -88,7 +88,7 @@ fn print_metadata_summary(metadata: &DatabaseMetadata) {
         if genomes.insert(&*reference.genome) {
             full_genome_bases += reference.full_genome_size as u64;
             effective_indexed_bases += reference.effective_indexed_size as u64;
-            marker_genomes += usize::from(reference.reference_type == ReferenceType::Markers);
+            marker_genomes += usize::from(reference.reference_type.is_marker_set());
             sized_marker_genomes += usize::from(reference.declared_genome_size.is_some());
         }
     }

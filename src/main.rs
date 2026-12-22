@@ -737,10 +737,10 @@ struct IndexArgs {
         long = "reference-type",
         value_name = "TYPE",
         default_value = "genome",
-        value_parser = ["genome", "markers"],
+        value_parser = ReferenceType::NAMES,
         ignore_case = true,
         help_heading = "Input and output",
-        help = "What each genome's sequences represent: genome (assembled sequences) or markers (one sequence per marker gene). Applies to genomes not listed in --reference-type-table."
+        help = "What each genome's sequences represent: genome (assembled sequences), genes (marker genes that are the same in every species, one sequence per gene) or regions (stretches selected for one species, one sequence per stretch). markers, the old name for marker sequences of either kind, is still accepted. Applies to genomes not listed in --reference-type-table."
     )]
     reference_type: String,
 
@@ -748,7 +748,7 @@ struct IndexArgs {
         long = "reference-type-table",
         value_name = "TSV",
         help_heading = "Input and output",
-        help = "Rows of genome_id<TAB>genome|markers that set the reference type of single genomes, for databases that mix genomes and marker genes."
+        help = "Rows of genome_id<TAB>type that set the reference type of single genomes (see --reference-type), for databases that mix types."
     )]
     reference_type_table: Option<String>,
 
@@ -1050,7 +1050,7 @@ fn resolve_index_max_occ(
     fraction: Option<f64>,
 ) -> usize {
     explicit.unwrap_or(
-        if reference_type == ReferenceType::Markers && !has_type_table && fraction.is_none() {
+        if reference_type.is_marker_set() && !has_type_table && fraction.is_none() {
             DEFAULT_MARKER_MAX_OCC
         } else {
             DEFAULT_MAX_OCC
@@ -1689,8 +1689,10 @@ mod tests {
     #[test]
     fn marker_only_indexes_default_to_a_higher_seed_occurrence_limit() {
         use super::resolve_index_max_occ;
-        use metax::db::ReferenceType::{Genome, Markers};
-        assert_eq!(resolve_index_max_occ(None, Markers, false, None), 500);
+        use metax::db::ReferenceType::{Genes, Genome, Markers, Regions};
+        for markers in [Genes, Regions, Markers] {
+            assert_eq!(resolve_index_max_occ(None, markers, false, None), 500);
+        }
         assert_eq!(resolve_index_max_occ(None, Genome, false, None), 100);
         assert_eq!(resolve_index_max_occ(None, Markers, true, None), 100);
         assert_eq!(resolve_index_max_occ(None, Genome, true, None), 100);

@@ -101,16 +101,13 @@ pub(crate) fn marker_species(references: impl IntoIterator<Item = ReferenceKind>
     let mut with_genomes = HashSet::new();
     let mut marker_genomes: MarkerSpecies = HashMap::new();
     for reference in references {
-        match reference.reference_type {
-            ReferenceType::Genome => {
-                with_genomes.insert(reference.taxid);
-            }
-            ReferenceType::Markers => {
-                marker_genomes
-                    .entry(reference.taxid)
-                    .or_default()
-                    .insert(reference.assembly_id);
-            }
+        if reference.reference_type.is_marker_set() {
+            marker_genomes
+                .entry(reference.taxid)
+                .or_default()
+                .insert(reference.assembly_id);
+        } else {
+            with_genomes.insert(reference.taxid);
         }
     }
     marker_genomes.retain(|taxid, _| !with_genomes.contains(taxid));

@@ -1143,7 +1143,12 @@ pub fn attach_taxonomy(database: &Path, dmp_dir: &str) -> Result<()> {
 /// can land on the genomes of its relatives there.
 pub fn report_genera_with_both_types(database: &Path) -> Result<()> {
     let metadata = DatabaseMetadata::load(database)?;
-    if metadata.uniform_reference_type().is_some() {
+    let marker_sets = metadata
+        .references
+        .iter()
+        .filter(|reference| reference.reference_type.is_marker_set())
+        .count();
+    if marker_sets == 0 || marker_sets == metadata.references.len() {
         return Ok(());
     }
     let taxonomy = match &metadata.labels {

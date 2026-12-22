@@ -1450,10 +1450,14 @@ fn reference_kinds(database: &DatabaseMetadata) -> Vec<ReferenceKind> {
     database
         .references
         .iter()
-        .map(|reference| match reference.reference_type {
-            ReferenceType::Markers => ReferenceKind::MarkerGene,
-            ReferenceType::Genome if database.is_fractional => ReferenceKind::Segment,
-            ReferenceType::Genome => ReferenceKind::Genome,
+        .map(|reference| {
+            if reference.reference_type.is_marker_set() {
+                ReferenceKind::MarkerGene
+            } else if database.is_fractional {
+                ReferenceKind::Segment
+            } else {
+                ReferenceKind::Genome
+            }
         })
         .collect()
 }

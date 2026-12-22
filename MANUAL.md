@@ -278,10 +278,10 @@ A database of catalogue labels (§3.4) has neither of the last two files.
 | `genome` | genome identifier |
 | `contig` | sequence identifier; in a fractional index, the contig and the coordinates of the segment |
 | `taxonomy` | the taxonomy labels of the FASTA header (§3.2) |
-| `reference_type` | `genome` or `markers`; layouts 3 and 4 only |
+| `reference_type` | `genome`, `genes`, `regions` or `markers` (§4.3), as given to `metax index`; layouts 3 and 4 only |
 | `declared_genome_size` | whole-genome size that the FASTA header of a marker genome declares, `NA` without one; layout 4 only |
 
-Layout 2 is written for databases of genomes only, so that earlier Metax 2 releases can read them; layout 3 when some genome is of type `markers`, and layout 4 when some marker genome declares its whole-genome size. The database fingerprint in the output files (§6) is a hash of these rows as read, so recompressing the file does not change it.
+Layout 2 is written for databases of genomes only, so that earlier Metax 2 releases can read them; layout 3 when some genome is a marker genome (§4.3), and layout 4 when some marker genome declares its whole-genome size. The database fingerprint in the output files (§6) is a hash of these rows as read, so recompressing the file does not change it.
 
 **`metax_taxonomy.tsv.gz`** opens with `#metax_taxonomy_version`; then, for a dump stored with the database, `#metax_version` and `#created`, the Metax version and UTC time that recorded it, and one `#dump_file` line per dump file with its size in bytes and SHA-256 checksum; then `#columns`. It has one row per taxid that the references name, their strain and reporting taxids, with `lineage_hash`, a 64-bit hash of the taxid, rank and name of every taxon in its lineage. It holds no names: these come from the dump, and the record only tells whether a dump gives these taxa the same names, ranks and lineages (§2).
 
@@ -326,16 +326,26 @@ During profiling with a fractional index, coverage and depth use the effective i
 
 ### 4.3 Marker-gene and mixed databases
 
-A genome can be represented by its assembled sequences (reference type `genome`, the default) or by a set of marker genes with one FASTA record per gene (reference type `markers`), such as the single-copy genes that GTDB uses for its trees. Set the type of every genome with `--reference-type` (default `genome`), or of single genomes with a two-column table (`--reference-type-table`):
+A genome can be represented by its assembled sequences or by markers, parts of it with one FASTA record each. The reference type says which:
+
+| Type | Sequences of the genome |
+| --- | --- |
+| `genome` | its assembled sequences (default) |
+| `genes` | marker genes that are the same in every species, such as the single-copy genes that GTDB uses for its trees |
+| `regions` | stretches selected for its species, at different places in every genome |
+
+Set the type of every genome with `--reference-type`, or of single genomes with a two-column table (`--reference-type-table`):
 
 ```bash
-metax index marker_genes.fa -o db_markers --reference-type markers -t 20
+metax index marker_genes.fa -o db_genes --reference-type genes -t 20
 metax index genomes_and_markers.fa -o db_mixed --reference-type-table types.tsv --dmp-dir taxonomy -t 20
 ```
 
-`types.tsv` has one `genome_id<TAB>genome|markers` row per genome whose type differs from `--reference-type`; lines starting with `#` are ignored.
+`types.tsv` has one `genome_id<TAB>type` row per genome whose type differs from `--reference-type`; lines starting with `#` are ignored.
 
-Marker genomes:
+`markers` is the old name for markers of either kind. It is still accepted, and databases built with it work as before. Metax 2.1.4 and earlier cannot read a database with `genes` or `regions`. To give a database another type, index its FASTA again.
+
+A genome of type `genes`, `regions` or `markers` is a *marker genome*. What this manual, the options and the output say of its marker genes holds for each of its records, a gene or a region. Marker genomes:
 
 - are indexed whole, also with `--fraction`;
 - have the summed marker length as genome size: read counts (profile column 4) are the reads mapped to the marker genes, not full-genome equivalents, and coverage refers to the marker genes. Depth (profile column 5) is that of the whole genome: a read on a marker gene adds its length, for a pair that of its first mate, over the placements that the genome's genes offer (§7.11). Marker genes are largely single-copy, so relative abundances of marker and genome taxa are comparable even though their read counts are not;
@@ -345,7 +355,7 @@ Marker genomes:
 
 A read counts on a marker gene only when enough of it lies inside the gene; a long read also counts on a gene when it aligns to more than half of the gene (§7.4).
 
-In a mixed database, reads from the part of a marker-only genome that is not indexed can map to the genomes of related species of type `genome`. `metax index` lists up to ten genera that hold species of both types; give the species of one genus the same type where possible.
+In a database with genomes of type `genome` and marker genomes, reads from the part of a marker genome that is not indexed can map to the genomes of related species of type `genome`. `metax index` lists up to ten genera that hold species of both; give the species of one genus the same type where possible.
 
 ### 4.4 Index options
 
@@ -353,7 +363,7 @@ Seed scheme:
 
 - `-k, --seed-length`: length of each syncmer component. Default `16`.
 - `-w, --seed-window`: seed density/window parameter; larger values produce fewer seeds and a smaller index. Default `37`.
-- `--max-occ`: discard seed keys occurring at more than N reference positions. Default `500` for an index of marker genes only (`--reference-type markers` without `--reference-type-table` or `--fraction`), where conserved genes share many seeds, and `100` otherwise.
+- `--max-occ`: discard seed keys occurring at more than N reference positions. Default `500` for an index of marker genomes only (`--reference-type` `genes`, `regions` or `markers`, without `--reference-type-table` or `--fraction`), where conserved genes share many seeds, and `100` otherwise.
 - `--seed-mode`: `randstrobe` (default) or `minimizer`.
 - `--hash-bits`: high hash bits stored as the lookup key (24–64). Default `32`.
 - `--strobe-start-dist-min` / `--strobe-start-dist-max`: start-to-start distance range between the two strobes. Defaults `30` and `90`.
@@ -1081,8 +1091,8 @@ metax profile -d db -i R1.fastq.gz -I R2.fastq.gz -o sample_lowbiomass -t 32 --l
 ### 8.7 Marker-gene database
 
 ```bash
-metax index marker_genes.fa -o db_markers --reference-type markers -t 20
-metax profile -d db_markers -i R1.fastq.gz -I R2.fastq.gz -o sample_markers -t 32
+metax index marker_genes.fa -o db_genes --reference-type genes -t 20
+metax profile -d db_genes -i R1.fastq.gz -I R2.fastq.gz -o sample_genes -t 32
 ```
 
 ### 8.8 Genome rows and the decisions table

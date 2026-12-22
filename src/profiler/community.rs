@@ -212,7 +212,7 @@ impl ResolvedReferences {
                 ref_len: reference.length,
                 profile_taxid: taxonomy.profile_taxid,
                 assembly_id,
-                is_marker: reference.reference_type == ReferenceType::Markers,
+                is_marker: reference.reference_type.is_marker_set(),
             }));
         }
         Ok(MetamReferences {

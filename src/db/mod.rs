@@ -58,16 +58,35 @@ pub enum ReferenceType {
     /// Assembled genome sequences: chromosomes, plasmids, scaffolds or contigs.
     #[default]
     Genome,
-    /// A set of marker genes, one reference sequence per gene. The genome size
-    /// is the summed marker length, so read counts are reported as mapped.
+    /// Marker genes that are the same in every species, one reference sequence
+    /// per gene.
+    Genes,
+    /// Stretches selected for one species, at different places in every genome,
+    /// one reference sequence per stretch.
+    Regions,
+    /// Markers of an unstated kind, the only marker type of earlier versions.
     Markers,
 }
 
 impl ReferenceType {
+    /// Every type by name; the first is the default.
+    pub const NAMES: [&'static str; 4] = ["genome", "genes", "regions", "markers"];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Genome => "genome",
+            Self::Genes => "genes",
+            Self::Regions => "regions",
             Self::Markers => "markers",
+        }
+    }
+
+    /// Whether markers of any kind represent the genome. Its genome size is
+    /// then the summed marker length, so read counts are reported as mapped.
+    pub fn is_marker_set(self) -> bool {
+        match self {
+            Self::Genome => false,
+            Self::Genes | Self::Regions | Self::Markers => true,
         }
     }
 }
@@ -78,8 +97,12 @@ impl std::str::FromStr for ReferenceType {
     fn from_str(value: &str) -> Result<Self> {
         match value.to_ascii_lowercase().as_str() {
             "genome" => Ok(Self::Genome),
+            "genes" => Ok(Self::Genes),
+            "regions" => Ok(Self::Regions),
             "markers" => Ok(Self::Markers),
-            _ => bail!("unsupported reference type '{value}'; expected genome or markers"),
+            _ => bail!(
+                "unsupported reference type '{value}'; expected genome, genes, regions or markers"
+            ),
         }
     }
 }
@@ -304,11 +327,10 @@ pub fn genome_species_next_to_markers(
             continue;
         };
         let (has_markers, genomes) = genera.entry(genus).or_default();
-        match kind {
-            ReferenceType::Markers => *has_markers = true,
-            ReferenceType::Genome => {
-                genomes.insert(species);
-            }
+        if kind.is_marker_set() {
+            *has_markers = true;
+        } else {
+            genomes.insert(species);
         }
     }
     genera
@@ -865,7 +887,7 @@ fn load_db_tsv(path: &Path) -> Result<DatabaseMetadata> {
                 };
                 let declared_genome_size = match rest.get(1) {
                     None | Some(&"NA") => None,
-                    Some(_) if reference_type != ReferenceType::Markers => bail!(
+                    Some(_) if !reference_type.is_marker_set() => bail!(
                         "a declared genome size is kept only for marker genomes (line {})",
                         line_no + 1
                     ),
@@ -1290,9 +1312,7 @@ fn read_reference_fasta(
             // Marker read counts are reported as mapped, so a marker genome's
             // size is its summed marker length; the declared size of the whole
             // genome is kept beside it.
-            Some(size)
-                if size > sequence_sum && genome.reference_type == ReferenceType::Markers =>
-            {
+            Some(size) if size > sequence_sum && genome.reference_type.is_marker_set() => {
                 declared_marker_sizes += 1;
                 genome.declared_genome_size = Some(size);
                 sequence_sum
@@ -1313,7 +1333,7 @@ fn read_reference_fasta(
     }
     if declared_marker_sizes > 0 {
         eprintln!(
-            "[index] note: {declared_marker_sizes} marker genomes declare a genome size larger than their marker genes; it is kept for the unclassified estimate, and their read counts and depth use the marker genes"
+            "[index] note: {declared_marker_sizes} marker genomes declare a genome size larger than their markers; it is kept for the unclassified estimate, and their read counts and depth use the markers"
         );
     }
     let unlisted = types
@@ -1654,10 +1674,8 @@ fn subsample_genome<R: rand::Rng + ?Sized>(
     const SHORT_GENOME_THRESHOLD: usize = 500_000;
 
     let mut segments = Vec::new();
-    // Short genomes, and marker genes of any size, are indexed whole.
-    if genome.reference_type == ReferenceType::Markers
-        || genome.full_genome_size < SHORT_GENOME_THRESHOLD
-    {
+    // Short genomes, and markers of any size, are indexed whole.
+    if genome.reference_type.is_marker_set() || genome.full_genome_size < SHORT_GENOME_THRESHOLD {
         for (idx, contig) in genome.contigs.iter().enumerate() {
             let len = contig.length;
             if len > 0 {
@@ -3120,6 +3138,29 @@ mod tests {
     }
 
     #[test]
+    fn each_marker_type_is_stored_as_given_and_handled_alike() {
+        let (_, markers) = build_typed("G1\tmarkers\n", None, "|5000");
+        for (name, reference_type) in [
+            ("genes", ReferenceType::Genes),
+            ("regions", ReferenceType::Regions),
+        ] {
+            let (loaded, text) = build_typed(&format!("G1\t{name}\n"), None, "|5000");
+            assert_eq!(text, markers.replace("\tmarkers\t", &format!("\t{name}\t")));
+            let of_g1 = loaded.references.iter().filter(|r| &*r.genome == "G1");
+            for r in of_g1 {
+                assert_eq!(r.reference_type, reference_type);
+                assert_eq!(r.declared_genome_size, Some(5000));
+            }
+        }
+        for name in ReferenceType::NAMES {
+            let parsed: ReferenceType = name.parse().unwrap();
+            assert_eq!(parsed.as_str(), name);
+            assert_eq!(parsed.is_marker_set(), name != "genome");
+        }
+        assert_eq!(ReferenceType::NAMES[0], ReferenceType::default().as_str());
+    }
+
+    #[test]
     fn a_marker_size_equal_to_the_marker_length_is_not_kept() {
         // Marker FASTAs that write the summed marker length as genome size
         // keep the version 3 layout.
@@ -3169,13 +3210,18 @@ mod tests {
             (ReferenceType::Markers, 12),
             (ReferenceType::Genome, 21),
             (ReferenceType::Genome, 22),
-            (ReferenceType::Markers, 31),
+            (ReferenceType::Genes, 31),
+            (ReferenceType::Regions, 32),
+            (ReferenceType::Genome, 41),
+            (ReferenceType::Regions, 42),
             (ReferenceType::Markers, 500),
             (ReferenceType::Genome, 600),
         ];
         let genera = genome_species_next_to_markers(species, genus_of);
-        assert_eq!(genera.len(), 1);
-        assert_eq!(genera[&1], HashSet::from([11]));
+        assert_eq!(
+            genera,
+            HashMap::from([(1, HashSet::from([11])), (4, HashSet::from([41]))])
+        );
     }
 
     #[test]
@@ -3184,13 +3230,15 @@ mod tests {
         let path = directory.path().join("types.tsv");
         std::fs::write(
             &path,
-            "# genome\ttype\nA\tmarkers\nB\tGENOME\n\nA\tmarkers\n",
+            "# genome\ttype\nA\tmarkers\nB\tGENOME\n\nA\tmarkers\nD\tgenes\nE\tRegions\n",
         )
         .unwrap();
         let types = ReferenceTypes::new(ReferenceType::Genome, Some(&path)).unwrap();
         assert_eq!(types.of("A"), ReferenceType::Markers);
         assert_eq!(types.of("B"), ReferenceType::Genome);
         assert_eq!(types.of("C"), ReferenceType::Genome);
+        assert_eq!(types.of("D"), ReferenceType::Genes);
+        assert_eq!(types.of("E"), ReferenceType::Regions);
 
         for bad in [
             "A\tmarkers\nA\tgenome\n",

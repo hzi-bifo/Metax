@@ -25,7 +25,7 @@ use super::evidence::{
     adjusted_deviation_pvalue, merged_interval_bases, EvidenceCoverage, PresenceAssembly,
 };
 use super::statistics::NEUTRAL_RATIO;
-use crate::db::{DatabaseMetadata, ReferenceType};
+use crate::db::DatabaseMetadata;
 
 /// Marker genes of the marker genomes and how this sample's fragments land on them.
 #[derive(Debug)]
@@ -99,7 +99,7 @@ impl MarkerModel {
         let mut genes: HashMap<u32, Vec<Gene>> = HashMap::new();
         let mut declared = HashMap::new();
         for (reference_id, reference) in db.references.iter().enumerate() {
-            if reference.reference_type == ReferenceType::Markers {
+            if reference.reference_type.is_marker_set() {
                 let assembly_id = assembly_of[reference_id];
                 genes.entry(assembly_id).or_default().push(Gene {
                     reference_id: u32::try_from(reference_id).ok()?,

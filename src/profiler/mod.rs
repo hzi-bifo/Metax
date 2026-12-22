@@ -26,7 +26,7 @@ use anyhow::{Context, Result};
 use clap::ValueEnum;
 use xxhash_rust::xxh3::Xxh3DefaultBuilder;
 
-use crate::db::{DatabaseMetadata, ReferenceType};
+use crate::db::DatabaseMetadata;
 use crate::mapper::tsv::{MetamMappingReceiver, SharedMetamProfile};
 use crate::progress::ProgressOptions;
 use crate::sequencer::Sequencer;
@@ -781,11 +781,11 @@ impl ProfilerConfig {
             database
                 .references
                 .iter()
-                .any(|reference| reference.reference_type == ReferenceType::Markers)
+                .any(|reference| reference.reference_type.is_marker_set())
         }) {
             log::warn!(
                 target: "PROFILER",
-                "The database has marker-gene references: for species represented by marker genes, classify.txt.gz lists only the reads placed on those genes, a small part of each genome, and not the reads from the rest of their genomes. Use profile.txt for abundances."
+                "The database represents genomes by markers: for their species, classify.txt.gz lists only the reads placed on the markers, a small part of each genome, and not the reads from the rest of the genome. Use profile.txt for abundances."
             );
         }
         true

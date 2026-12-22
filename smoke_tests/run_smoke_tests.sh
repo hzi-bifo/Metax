@@ -736,6 +736,25 @@ run_metax profile --db "$WORK/db_one" --no-taxdmp -i "$WORK/se.fq" -o "$WORK/no_
   --temp-dir "$WORK/stage" --min-identity 0.90 --mapped-len 50 --min-mapped-fraction 0.50
 assert_single_row_profile "$WORK/no_taxdmp.profile.txt" 100 100 species
 
+# Every type of marker is stored as given and gives the same profile rows; an
+# unknown type is refused.
+for type in markers genes regions; do
+  run_metax index "$WORK/labels.fa" -o "$WORK/db_$type" "${LABEL_INDEX_ARGS[@]}" --reference-type "$type"
+  gzip -dc "$WORK/db_$type/metax_db.tsv.gz" | grep -q $'^#reference_type\t'"$type"'$'
+  cmp <(gzip -dc "$WORK/db_$type/metax_db.tsv.gz" | sed "s/\t$type\$/\tmarkers/") <(gzip -dc "$WORK/db_markers/metax_db.tsv.gz")
+  run_metax profile --db "$WORK/db_$type" -i "$WORK/se.fq" -o "$WORK/type_$type" -t 2 --temp-dir "$WORK/stage" \
+    --min-identity 0.90 --mapped-len 50 --min-mapped-fraction 0.50 --min-marker-genes 1
+  assert_single_row_profile "$WORK/type_$type.profile.txt" SGB1 s:SGB1 species
+  cmp <(tail -n +2 "$WORK/type_$type.profile.txt") <(tail -n +2 "$WORK/type_markers.profile.txt")
+done
+printf 'L1\tregions\n' >"$WORK/types.tsv"
+run_metax index "$WORK/labels.fa" -o "$WORK/db_type_table" "${LABEL_INDEX_ARGS[@]}" --reference-type-table "$WORK/types.tsv"
+cmp <(gzip -dc "$WORK/db_type_table/metax_db.tsv.gz") <(gzip -dc "$WORK/db_regions/metax_db.tsv.gz")
+if run_metax index "$WORK/labels.fa" -o "$WORK/db_type_bad" "${LABEL_INDEX_ARGS[@]}" --reference-type plasmids 2>/dev/null; then
+  echo "an unknown reference type unexpectedly indexed" >&2
+  exit 1
+fi
+
 # Labels with other characters, numbers among labels and a taxon with two
 # ancestors at one rank stop the index, each listed with its fix.
 cat >"$WORK/labels_bad.fa" <<EOF
