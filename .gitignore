@@ -29,3 +29,5 @@ Thumbs.db
 *.rej
 .idea/
 .vscode/
+.codex
+.cargo
