@@ -15,6 +15,16 @@
 //! species) whose placements, on genome references or marker genomes, lie
 //! within the tie margin of its best one.
 //!
+//! A match below species to a genome represented by selected regions places no
+//! fragment ([`Level::places`]). The regions of related species lie at
+//! different places of their genomes, so a fragment from an unselected part of
+//! a genome often meets a relative's region, while its own species has no
+//! sequence there: such a match shows a relative, not a missing organism. A
+//! fragment without a species-level candidate therefore keeps only the best
+//! placements and the tie set on other genomes; one whose best placements are
+//! all on selected regions stays unexplained. Marker genes are the same in
+//! every species, so there the fragment would have met its own species' gene.
+//!
 //! A candidate row's fragments are measured on the genome they fit best as a
 //! set, its evidence genome: the genome that most of them fit with their
 //! fewest errors. A fragment that fits several genomes equally well counts on
@@ -82,7 +92,7 @@ use std::sync::Arc;
 
 use super::{
     best_tied, candidate_errors, fold_candidates, fragment_depth, longest_alignment,
-    placement_identity, ranked, share_reads_after, CoverageTests, EmSettings, Fragment,
+    placement_identity, ranked_on, share_reads_after, CoverageTests, EmSettings, Fragment,
 };
 use crate::profiler::community::MappingData;
 use crate::profiler::evidence::{
@@ -429,6 +439,18 @@ impl Level<'_> {
         }
     }
 
+    /// Whether a match to genome `assembly` can place a fragment of `kind`
+    /// above species: not that of a fragment without a species-level candidate
+    /// to a genome represented by selected regions.
+    fn places(&self, kind: Kind, assembly: u32) -> bool {
+        kind != Kind::BelowSpecies
+            || !self
+                .tests
+                .markers
+                .as_deref()
+                .is_some_and(|model| model.is_regions_genome(assembly))
+    }
+
     /// Whether the reads are long reads.
     fn long_reads(&self) -> bool {
         self.not_kept.1.mode == EvidenceMode::Long
@@ -466,8 +488,9 @@ struct Placement {
 }
 
 /// The level's fragments, their distinct tie sets (taxa by taxid), their
-/// placements, the genomes holding them, and the fragments' hits on further
-/// marker genes.
+/// placements, the genomes holding them, the fragments' hits on further
+/// marker genes, and the number of fragments that no best placement can place
+/// ([`Level::places`]).
 #[derive(Default)]
 struct Collected {
     placed: Vec<Placed>,
@@ -475,6 +498,7 @@ struct Collected {
     sets: Vec<Vec<u32>>,
     genomes: HashMap<u32, GenomeOf>,
     gene_hits: Vec<PresenceInterval>,
+    on_regions: usize,
 }
 
 /// The genera of a tie set's taxa that have one, by taxid, and the genus
@@ -691,6 +715,9 @@ pub(super) struct HigherLevels {
     /// Fragments of each kind, and those left unexplained.
     pub(super) fragments: [usize; 2],
     pub(super) unexplained: usize,
+    /// The unexplained fragments without a species-level candidate whose best
+    /// placements are all on genomes represented by selected regions.
+    pub(super) on_regions: usize,
     /// With `keep_shares`, each placed fragment's read and its shares.
     pub(super) shares: FragmentShares,
     /// Where the fragments of each taxon without a row moved: the next taxon
@@ -751,6 +778,7 @@ pub(super) fn place(level: &Level, lineages: &Lineages) -> HigherLevels {
         sets,
         genomes,
         gene_hits,
+        on_regions,
     } = collect(level);
     let genera = sets
         .iter()
@@ -768,7 +796,7 @@ pub(super) fn place(level: &Level, lineages: &Lineages) -> HigherLevels {
         fewest_fragments: Model::fewest_fragments(level.data),
         destination: vec![Destination::Unexplained; placed.len()],
         pending: HashMap::new(),
-        unexplained: 0,
+        unexplained: on_regions,
     };
     let GenusRows {
         candidates,
@@ -789,12 +817,14 @@ pub(super) fn place(level: &Level, lineages: &Lineages) -> HigherLevels {
     for fragment in &placed {
         fragments[fragment.kind as usize] += 1;
     }
+    fragments[Kind::BelowSpecies as usize] += on_regions;
     HigherLevels {
         rows,
         genera: candidates,
         taxa,
         fragments,
         unexplained: placing.unexplained,
+        on_regions,
         shares,
         moved,
         genus_start,
@@ -1437,7 +1467,9 @@ fn share_tied(
             policy,
             &of_kind,
             |&i| placed[i as usize].read,
-            |_, candidates| ranked(candidates, policy.mode).map(|found| found.0),
+            |_, candidates| {
+                ranked_on(candidates, policy.mode, |id| level.places(kind, id)).map(|found| found.0)
+            },
             |&i, found| {
                 let fragment = &placed[i as usize];
                 let candidates = found
@@ -1466,8 +1498,10 @@ fn share_tied(
 }
 
 /// Build the level's fragments: each read of both kinds with its tie set
-/// ([`tie_set`]) and its placements with the fewest errors ([`ranked`]), the
-/// first in the mapping output, its best, before the others.
+/// ([`tie_set`]) and its placements with the fewest errors ([`ranked_on`]), the
+/// first in the mapping output, its best, before the others; both on the
+/// genomes that can place it ([`Level::places`]). A read without such a
+/// placement with the fewest errors is only counted, not placed by a worse one.
 fn collect(level: &Level) -> Collected {
     let mut index: HashMap<Vec<u32>, u32> = HashMap::new();
     let mut found = Collected::default();
@@ -1481,13 +1515,16 @@ fn collect(level: &Level) -> Collected {
             reads,
             |&read| read,
             |_, candidates| {
-                let (ranked, _) = ranked(candidates, policy.mode)?;
+                let places = |assembly| level.places(kind, assembly);
+                let (ranked, fewest) = ranked_on(candidates, policy.mode, places)?;
                 let longest = longest_alignment(candidates.iter().map(|c| &c.best));
-                let fewest = ranked[0].1;
                 let mut best = candidates
                     .iter()
                     .flat_map(|candidate| candidate.placements.iter().map(move |p| (p, candidate)))
-                    .filter(|(placement, _)| candidate_errors(placement, longest) <= fewest)
+                    .filter(|(placement, _)| {
+                        candidate_errors(placement, longest) <= fewest
+                            && places(placement.assembly_id)
+                    })
                     .map(|(placement, candidate)| {
                         let hits = candidate
                             .other_gene_hits
@@ -1505,9 +1542,12 @@ fn collect(level: &Level) -> Collected {
                 let Some((taxa, placements)) = result else {
                     return;
                 };
+                let Some(&(best, _)) = placements.first() else {
+                    found.on_regions += 1;
+                    return;
+                };
                 let next = index.len() as u32;
                 let ties = *index.entry(taxa).or_insert(next);
-                let best = placements[0].0;
                 let first = found.placements.len() as u32;
                 for (placement, hits) in placements {
                     found
@@ -1585,6 +1625,7 @@ fn most_listed(sets: &HashMap<u32, usize>, genera: &[Genera]) -> Vec<u32> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::ranked;
     use super::super::test_fixtures::{data, row};
     use super::*;
     use crate::profiler::evidence::{CandidateScratch, EvidenceAlignment, EvidenceMode};
@@ -1727,6 +1768,13 @@ mod tests {
             }
         }
 
+        /// With the genomes `regions` represented by selected regions.
+        fn on_regions(self, regions: &[u32]) -> Self {
+            let geometry = FragmentGeometry::new(FragmentLayout::Reads, 100, 100, 50, 0.6);
+            let model = MarkerModel::from_gene_lengths(&[], geometry);
+            self.with_model(model.with_regions(regions.iter().copied().collect()))
+        }
+
         /// With the marker model `model`.
         fn with_model(self, model: MarkerModel) -> Self {
             Self {
@@ -1740,18 +1788,22 @@ mod tests {
             let below = (0..self.below.len()).collect::<Vec<_>>();
             let not_kept = (below.len()..below.len() + self.not_kept.len()).collect::<Vec<_>>();
             let mut data = data(self.below.into_iter().chain(self.not_kept).collect());
+            let on_genes = self
+                .markers
+                .as_ref()
+                .is_some_and(|model| model.is_marker_genome(60));
             data.marker_model = self.markers.clone();
-            data.unclassified_species = self.markers.is_some().then(MarkerSpecies::new);
+            data.unclassified_species = on_genes.then(MarkerSpecies::new);
             let tests = CoverageTests {
                 multiple_tests: 1,
                 chunk_cutoff: 0.0,
                 ratio_bounds: (0.6, 0.75),
-                min_marker_genes: if self.markers.is_some() { 3 } else { 0 },
+                min_marker_genes: if on_genes { 3 } else { 0 },
                 markers: self.markers,
                 low_abundance: false,
                 gc: None,
             };
-            let layout = if tests.markers.is_some() {
+            let layout = if on_genes {
                 GenomeLayout::new(std::iter::once((0, 1)).chain((1..=40).map(|_| (60, 1_000))))
             } else {
                 GenomeLayout::new(
@@ -2468,6 +2520,76 @@ mod tests {
             .taxa
             .iter()
             .all(|taxon| taxon.measured.tied[..] == [11]));
+    }
+
+    #[test]
+    fn a_match_below_species_to_selected_regions_places_no_read() {
+        // Reads without a species-level match on genome 1 (genus 100) make a row, but not when regions selected for
+        // its species represent it.
+        let below = || reads(&[(1001, 1, 0.85)], 250, true);
+        let found = Setup::genomes(below(), Vec::new()).place();
+        assert_eq!(rows(&found), [(40, Rank::Family, 250.0)]);
+        let found = Setup::genomes(below(), Vec::new()).on_regions(&[1]).place();
+        assert!(found.rows.is_empty() && found.genera.is_empty() && found.taxa.is_empty());
+        assert_eq!((found.fragments, found.unexplained), ([250, 0], 250));
+        assert_eq!(found.on_regions, 250);
+        assert!(found.shares.is_empty());
+        // Reads of species not kept, which match a species, are placed as on any genome.
+        let not_kept = reads(&[(1001, 1, 0.99)], 250, true);
+        let found = Setup::genomes(Vec::new(), not_kept)
+            .on_regions(&[1])
+            .place();
+        assert_eq!(rows(&found), [(100, Rank::Genus, 250.0)]);
+        assert_eq!((found.unexplained, found.on_regions), (0, 0));
+    }
+
+    #[test]
+    fn a_read_tied_with_selected_regions_goes_to_its_other_matches() {
+        // Tied between genome 1 (genus 100) on regions and genome 11 (genus 101): unique to genus 101.
+        let tied = reads(&[(1001, 1, 0.90), (1011, 11, 0.90)], 250, true);
+        let found = Setup::genomes(tied.clone(), Vec::new()).place();
+        assert_eq!(rows(&found), [(40, Rank::Family, 250.0)]);
+        let found = Setup::genomes(tied, Vec::new()).on_regions(&[1]).place();
+        assert_eq!(rows(&found), [(101, Rank::Genus, 250.0)]);
+        assert_eq!(found.rows[0].measured.tied[..], [11]);
+        // A worse match elsewhere, even within the tie margin, does not stand in for the best on regions.
+        for worse in [0.897, 0.88] {
+            let reads = reads(&[(1001, 1, 0.90), (1011, 11, worse)], 250, true);
+            let found = Setup::genomes(reads, Vec::new()).on_regions(&[1]).place();
+            assert!(found.rows.is_empty());
+            assert_eq!(found.on_regions, 250);
+        }
+        // Species 1001 has genome 1 on regions and genome 2: it stays in the tie set of a read best on genome 11
+        // only with a match to genome 2 within the tie margin.
+        for (on_genome_2, row) in [
+            (0.897, (40, Rank::Family, 250.0)),
+            (0.88, (101, Rank::Genus, 250.0)),
+        ] {
+            let on = [(1001, 1, 0.90), (1001, 2, on_genome_2), (1011, 11, 0.90)];
+            let found = Setup::genomes(reads(&on, 250, true), Vec::new())
+                .on_regions(&[1])
+                .place();
+            assert_eq!(rows(&found), [row], "{on_genome_2}");
+        }
+    }
+
+    #[test]
+    fn a_read_tied_across_genera_takes_no_share_of_a_genus_it_meets_on_selected_regions() {
+        // Genera 100 and 102 have rows. Reads without a species-level match tied between genera 101 and 102 also
+        // match genome 1 of genus 100 a little worse.
+        let mut not_kept = reads(&[(1001, 1, 0.99)], 300, true);
+        not_kept.extend(reads(&[(1021, 21, 0.99)], 300, true));
+        let on = [(1011, 11, 0.90), (1021, 21, 0.90), (1001, 1, 0.89)];
+        let genera_of = |regions: &[u32]| {
+            let found = Setup::genomes(reads(&on, 10, true), not_kept.clone())
+                .on_regions(regions)
+                .place();
+            assert_eq!(found.unexplained, 0);
+            let tied = found.shares.iter().find(|(read, _)| *read == 0).unwrap();
+            tied.1.iter().map(|share| share.0).collect::<Vec<_>>()
+        };
+        assert_eq!(genera_of(&[]), [100, 102]);
+        assert_eq!(genera_of(&[1]), [102]);
     }
 
     #[test]

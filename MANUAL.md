@@ -343,7 +343,9 @@ metax index genomes_and_markers.fa -o db_mixed --reference-type-table types.tsv 
 
 `types.tsv` has one `genome_id<TAB>type` row per genome whose type differs from `--reference-type`; lines starting with `#` are ignored.
 
-`markers` is the old name for markers of either kind. It is still accepted, and databases built with it work as before. Metax 2.1.4 and earlier cannot read a database with `genes` or `regions`. To give a database another type, index its FASTA again.
+The type matters for reads that match no species. A read from a part of a genome that is not indexed often matches a relative's region, but rarely a relative's marker gene. On genomes of type `regions`, such a match therefore places no read above species, as it would give rows to families that are not in the sample (§7.8).
+
+`markers` is the old name for markers of either kind. It is still accepted, and databases built with it work as before; index a database of regions again with type `regions` to use the rule. Metax 2.1.4 and earlier cannot read a database with `genes` or `regions`. To give a database another type, index its FASTA again.
 
 A genome of type `genes`, `regions` or `markers` is a *marker genome*. What this manual, the options and the output say of its marker genes holds for each of its records, a gene or a region. Marker genomes:
 
@@ -356,6 +358,8 @@ A genome of type `genes`, `regions` or `markers` is a *marker genome*. What this
 A read counts on a marker gene only when enough of it lies inside the gene; a long read also counts on a gene when it aligns to more than half of the gene (§7.4).
 
 In a database with genomes of type `genome` and marker genomes, reads from the part of a marker genome that is not indexed can map to the genomes of related species of type `genome`. `metax index` lists up to ten genera that hold species of both; give the species of one genus the same type where possible.
+
+`genes` and `regions` go together in one database when related genomes have the same type, best all genomes of a phylum, for example genes for bacteria and archaea and regions for fungi. When related families differ in type, the marker genes of a genome of type `regions` are not in the database, so reads from them match the genes of its relatives and can make false rows above species there.
 
 ### 4.4 Index options
 
@@ -928,6 +932,8 @@ Two kinds of reads come here:
 
 A read's *tie set* holds the taxa whose placements lie within the tie margin of its best one.
 
+**Selected regions.** A match to a genome of type `regions` (§4.3) does not place a read without a species-level match. Regions lie at different places in every genome, so a read from a part of a genome without regions often matches a relative's region, which shows a relative and not an organism missing from the database. Of its best placements such a read keeps those on other genomes, and in its tie set the taxa it matches there. When none of its best placements is on another genome, it stays unexplained, also when it has a worse one. Reads of species not kept are placed on regions as on marker genes.
+
 A candidate row is measured on its *evidence genome*, the genome that most of its reads fit with their fewest errors. A read that fits several genomes equally well counts on each of them, so the result does not depend on how the taxa are numbered. When equally many reads fit several genomes so, the one with the nearest kept relative is taken, as related taxa tend to occur together: a genome whose own species is kept first, then one with a kept species in its genus, its family and so on up to its domain; then the first in the database. The row is measured with that genome's model (§7.4), and its tests depend on the model:
 
 | Test | Evidence on a genome reference | Evidence on a marker genome |
@@ -1115,6 +1121,7 @@ metax profile -d db_frac_10 -i R1.fastq.gz -I R2.fastq.gz -o sample_frac -t 32 -
 - On marker-gene and fractional databases, per-read classification lists only the reads on the indexed part of each genome (§6.3).
 - A reference that consists mostly of foreign DNA can produce a false row above species (§7.8).
 - A genus missing from the database can be reported as a close sister genus (§7.8).
+- An organism missing from the database is not reported above species when all its relatives there are of type `regions` (§7.8).
 - The identity margin also reports at genus, or leaves out, a species present only as a strain that has diverged clearly from every reference of its species (§7.10).
 - The unclassified estimate counts reads failing the read-level gates, and reads of removed species that no row above species takes, as unexplained, so it errs high. For marker databases it depends on the genome sizes declared in the reference FASTA (§7.12).
 - A database of catalogue labels knows only the lineages its headers give (§3.4), and takes no host filter.

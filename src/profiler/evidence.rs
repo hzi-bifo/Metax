@@ -899,7 +899,7 @@ fn fraction_at_least(fraction: f32, threshold: f64) -> bool {
 }
 
 #[inline]
-fn placement_is_better(
+pub(crate) fn placement_is_better(
     left: &CandidatePlacement,
     right: &CandidatePlacement,
     mode: EvidenceMode,

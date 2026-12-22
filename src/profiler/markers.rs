@@ -19,13 +19,13 @@
 //!
 //! [`calculate_coverage`]: super::evidence::calculate_coverage
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::evidence::{
     adjusted_deviation_pvalue, merged_interval_bases, EvidenceCoverage, PresenceAssembly,
 };
 use super::statistics::NEUTRAL_RATIO;
-use crate::db::DatabaseMetadata;
+use crate::db::{DatabaseMetadata, ReferenceType};
 
 /// Marker genes of the marker genomes and how this sample's fragments land on them.
 #[derive(Debug)]
@@ -41,6 +41,9 @@ pub(crate) struct MarkerModel {
     /// The whole-genome size that each marker genome declares, by assembly
     /// id.
     declared: HashMap<u32, usize>,
+    /// Assembly ids of the marker genomes whose markers are regions selected
+    /// for one species ([`ReferenceType::Regions`]).
+    regions: HashSet<u32>,
     geometry: FragmentGeometry,
 }
 
@@ -98,6 +101,7 @@ impl MarkerModel {
     ) -> Option<Self> {
         let mut genes: HashMap<u32, Vec<Gene>> = HashMap::new();
         let mut declared = HashMap::new();
+        let mut regions = HashSet::new();
         for (reference_id, reference) in db.references.iter().enumerate() {
             if reference.reference_type.is_marker_set() {
                 let assembly_id = assembly_of[reference_id];
@@ -108,14 +112,18 @@ impl MarkerModel {
                 if let Some(size) = reference.declared_genome_size {
                     declared.insert(assembly_id, size);
                 }
+                if reference.reference_type == ReferenceType::Regions {
+                    regions.insert(assembly_id);
+                }
             }
         }
-        (!genes.is_empty()).then(|| Self::new(genes, declared, geometry))
+        (!genes.is_empty()).then(|| Self::new(genes, declared, regions, geometry))
     }
 
     fn new(
         genes: HashMap<u32, Vec<Gene>>,
         declared: HashMap<u32, usize>,
+        regions: HashSet<u32>,
         geometry: FragmentGeometry,
     ) -> Self {
         let placements = genes
@@ -146,6 +154,7 @@ impl MarkerModel {
             placements,
             long_read_genes,
             declared,
+            regions,
             geometry,
         }
     }
@@ -168,7 +177,7 @@ impl MarkerModel {
                 (assembly_id, genes)
             })
             .collect();
-        Self::new(genes, HashMap::new(), geometry)
+        Self::new(genes, HashMap::new(), HashSet::new(), geometry)
     }
 
     /// The model with the whole-genome sizes `declared` by assembly id.
@@ -177,8 +186,19 @@ impl MarkerModel {
         Self { declared, ..self }
     }
 
+    /// The model with the genomes `regions` represented by selected regions.
+    #[cfg(test)]
+    pub(crate) fn with_regions(self, regions: HashSet<u32>) -> Self {
+        Self { regions, ..self }
+    }
+
     pub(crate) fn is_marker_genome(&self, assembly_id: u32) -> bool {
         self.genes.contains_key(&assembly_id)
+    }
+
+    /// Whether regions selected for one species represent genome `assembly_id`.
+    pub(crate) fn is_regions_genome(&self, assembly_id: u32) -> bool {
+        self.regions.contains(&assembly_id)
     }
 
     /// Fragment placements that the marker genes of a genome offer, summed
@@ -818,10 +838,46 @@ mod tests {
         let model = MarkerModel::new(
             HashMap::from([(0, genes(&[1_000, 250, 100])), (1, genes(&[100]))]),
             HashMap::new(),
+            HashSet::new(),
             geometry(FragmentLayout::PairsAndLoneMates),
         );
         assert_eq!(model.fragment_placements(0), Some(1_191.0 + 382.0));
         assert_eq!(model.fragment_placements(1), None);
         assert_eq!(model.fragment_placements(2), None);
+    }
+
+    #[test]
+    fn the_model_knows_the_genomes_represented_by_selected_regions() {
+        let types = [
+            ReferenceType::Genome,
+            ReferenceType::Genes,
+            ReferenceType::Regions,
+            ReferenceType::Markers,
+        ];
+        let references = types.map(|reference_type| crate::db::ReferenceMetadata {
+            name: format!("{reference_type}|a"),
+            length: 1_000,
+            genome: reference_type.as_str().into(),
+            contig: "a".to_string(),
+            full_genome_size: 1_000,
+            effective_indexed_size: 1_000,
+            taxonomy_field: "s:8".into(),
+            reference_type,
+            declared_genome_size: None,
+        });
+        let database = DatabaseMetadata {
+            metam_index: "metax_db.mxi".into(),
+            references: references.to_vec(),
+            is_fractional: false,
+            labels: None,
+        };
+        let geometry = geometry(FragmentLayout::Reads);
+        let model = MarkerModel::from_database(&database, &[0, 1, 2, 3], geometry).unwrap();
+        let of = |f: fn(&MarkerModel, u32) -> bool| [0, 1, 2, 3].map(|id| f(&model, id));
+        assert_eq!(of(MarkerModel::is_marker_genome), [false, true, true, true]);
+        assert_eq!(
+            of(MarkerModel::is_regions_genome),
+            [false, false, true, false]
+        );
     }
 }

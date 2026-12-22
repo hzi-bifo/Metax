@@ -84,8 +84,9 @@ use rayon::prelude::*;
 use self::gc_curve::{FitGenome, GcAllowance, GenomeSequences};
 use super::MappingData;
 use crate::profiler::evidence::{
-    calculate_coverage, merge_spans, CandidatePlacement, CandidateScratch, EvidenceCoverage,
-    EvidenceMode, EvidencePolicy, GeneHit, PresenceAssembly, PresenceInterval, TerminalCandidate,
+    calculate_coverage, merge_spans, placement_is_better, CandidatePlacement, CandidateScratch,
+    EvidenceCoverage, EvidenceMode, EvidencePolicy, GeneHit, PresenceAssembly, PresenceInterval,
+    TerminalCandidate,
 };
 use crate::profiler::likelihood_em::{self, ReadGroups};
 use crate::profiler::markers::MarkerModel;
@@ -1092,6 +1093,14 @@ impl Run<'_> {
                 found.taxa.len(),
                 found.unexplained
             );
+            if found.on_regions > 0 {
+                log::info!(
+                    target: "PROFILER",
+                    "{} of the unexplained reads without a species-level match fit only genomes \
+                     represented by selected regions best, which place no read above species.",
+                    found.on_regions
+                );
+            }
             found
         });
         (higher, to_credit)
@@ -1603,6 +1612,51 @@ fn ranked(
         .map(|&(errors, candidate)| (candidate.taxid, tied_errors(errors, fewest, margin)))
         .collect();
     Some((taxa, best))
+}
+
+/// A fragment's `candidates` ranked as [`ranked`] does, each taxon by its best
+/// placement on the genomes that `admits` takes, and the fewest errors of all
+/// its placements, with which candidates tie. Taxa without a placement on such
+/// a genome are left out.
+fn ranked_on(
+    candidates: &[TerminalCandidate],
+    mode: EvidenceMode,
+    admits: impl Fn(u32) -> bool,
+) -> Option<(Vec<(u32, f64)>, f64)> {
+    let (all, best) = ranked(candidates, mode)?;
+    let fewest = all[0].1;
+    let admitted = |placement: &&CandidatePlacement| admits(placement.assembly_id);
+    if candidates
+        .iter()
+        .flat_map(|candidate| &candidate.placements)
+        .all(|placement| admitted(&placement))
+    {
+        return Some((all, fewest));
+    }
+    let longest = longest_alignment(candidates.iter().map(|c| &c.best));
+    let margin = tie_margin(mode, f64::from(best.best.both_mapped), LONG_TIE_SHARE);
+    let mut on_admitted = candidates
+        .iter()
+        .filter_map(|candidate| {
+            let best = candidate
+                .placements
+                .iter()
+                .filter(admitted)
+                .reduce(|best, other| {
+                    if placement_is_better(other, best, mode) {
+                        other
+                    } else {
+                        best
+                    }
+                })?;
+            Some((candidate.taxid, candidate_errors(best, longest)))
+        })
+        .collect::<Vec<_>>();
+    on_admitted.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+    for (_, errors) in &mut on_admitted {
+        *errors = tied_errors(*errors, fewest, margin);
+    }
+    Some((on_admitted, fewest))
 }
 
 /// The candidate of taxon `taxid` among a fragment's `candidates`.

@@ -1522,6 +1522,7 @@ mod tests {
             ],
             fragments: [620, 270],
             unexplained: 250,
+            on_regions: 0,
             shares: Vec::new(),
             moved: HashMap::from([(2000, None)]),
             genus_start: HashMap::from([(100, Some(1000))]),
