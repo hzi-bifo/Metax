@@ -14,6 +14,7 @@ use std::process;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub use self::genome_folder::{parse_extension, GenomeFolder, ReferenceSource};
 use crate::progress::{self, ProgressOptions};
 use crate::taxonomy::field::{FieldTaxids, FieldTokens};
 use crate::taxonomy::labels::taxid_of_key;
@@ -29,6 +30,8 @@ use metam::{
     progress::log_message,
     seeds::{SeedMode, StrobeStartDistance},
 };
+
+mod genome_folder;
 
 pub const DB_TSV_FILE: &str = "metax_db.tsv.gz";
 const METAM_INDEX_FILE: &str = "metax_db.mxi";
@@ -356,7 +359,7 @@ impl DatabaseMetadata {
 
 #[allow(clippy::too_many_arguments)]
 pub fn build_database(
-    fasta: &str,
+    reference: &ReferenceSource,
     outdir: &str,
     subsample: Option<SubsampleParams>,
     threads: Option<usize>,
@@ -382,16 +385,19 @@ pub fn build_database(
         }
     }
 
-    let fasta_path = Path::new(fasta);
-    if !fasta_path.exists() {
-        bail!("reference FASTA {} does not exist", fasta);
+    match reference {
+        ReferenceSource::Fasta(path) if !path.exists() => {
+            bail!("reference FASTA {} does not exist", path.display())
+        }
+        ReferenceSource::Fasta(_) => {}
+        ReferenceSource::Genomes(folder) => folder.report(outdir_path, options.quiet)?,
     }
     if let Some(params) = subsample {
         validate_subsample_params(params, threads)?;
     }
 
     let labelled = matches!(taxa, IndexTaxa::Labels);
-    let input = read_reference_fasta(fasta_path, types, labelled)?;
+    let input = read_reference_fasta(reference, types, labelled)?;
     let labels = labelled
         .then(|| check_labels(&input, outdir_path, options.quiet))
         .transpose()?;
@@ -435,13 +441,13 @@ pub fn build_database(
         let _cleanup_reference = RemoveFileOnDrop::new(reference_path.clone());
         let references = write_metam_reference(
             &reference_path,
-            fasta_path,
+            reference,
             selected,
             force_sampled_field,
             labelled,
         )?;
         let indexed = run_metam_index(
-            &reference_path,
+            ReferenceSource::Fasta(reference_path.clone()).open()?,
             &index_path,
             threads.unwrap_or(1).max(1),
             options,
@@ -452,7 +458,7 @@ pub fn build_database(
     } else {
         let references = build_direct_reference_metadata(selected)?;
         let indexed = run_metam_index(
-            fasta_path,
+            reference.open()?,
             &index_path,
             threads.unwrap_or(1).max(1),
             options,
@@ -1196,33 +1202,22 @@ impl SelectedRecord {
     }
 }
 
-/// The genomes of the reference FASTA at `path`; their taxonomy fields hold
-/// labels when `labelled`.
-fn read_reference_fasta(
-    path: &Path,
-    types: &ReferenceTypes,
-    labelled: bool,
-) -> Result<ReferenceInput> {
-    let reader = open_text_reader(path)?;
-    let reader = BufReader::new(reader);
-    let mut genomes: IndexMap<String, GenomeInput> = IndexMap::new();
-    let mut record_order: Vec<RecordPosition> = Vec::new();
+/// Check the bases of the FASTA that `reader` gives and hand each record's
+/// header and length to `record`, in order. `source` names the input in errors.
+fn scan_records(
+    reader: impl BufRead,
+    source: &ReferenceSource,
+    mut record: impl FnMut(String, usize) -> Result<()>,
+) -> Result<()> {
     let mut current_header: Option<String> = None;
     let mut current_len = 0usize;
-
     for (line_no, line) in reader.lines().enumerate() {
-        let line = line.with_context(|| format!("failed reading FASTA {}", path.display()))?;
+        let line = line.with_context(|| format!("failed reading {source}"))?;
         if let Some(rest) = line.strip_prefix('>') {
-            if let Some(header) = current_header.take() {
-                record_order.push(store_input_record(
-                    &mut genomes,
-                    &header,
-                    current_len,
-                    labelled,
-                )?);
+            if let Some(header) = current_header.replace(rest.trim().to_string()) {
+                record(header, current_len)?;
                 current_len = 0;
             }
-            current_header = Some(rest.trim().to_string());
         } else {
             let sequence_line = line.trim();
             if sequence_line.is_empty() {
@@ -1230,22 +1225,49 @@ fn read_reference_fasta(
             }
             let header = current_header.as_deref().ok_or_else(|| {
                 anyhow!(
-                    "FASTA sequence encountered before first header at line {} in {}",
-                    line_no + 1,
-                    path.display()
+                    "FASTA sequence encountered before first header at line {} in {source}",
+                    line_no + 1
                 )
             })?;
             validate_sequence_line(sequence_line, header, current_len)?;
             current_len += sequence_line.len();
         }
     }
-    if let Some(header) = current_header.take() {
-        record_order.push(store_input_record(
-            &mut genomes,
-            &header,
-            current_len,
-            labelled,
-        )?);
+    if let Some(header) = current_header {
+        record(header, current_len)?;
+    }
+    Ok(())
+}
+
+/// The genomes of the reference sequences `source`; their taxonomy fields hold
+/// labels when `labelled`.
+fn read_reference_fasta(
+    source: &ReferenceSource,
+    types: &ReferenceTypes,
+    labelled: bool,
+) -> Result<ReferenceInput> {
+    let mut genomes: IndexMap<String, GenomeInput> = IndexMap::new();
+    let mut record_order: Vec<RecordPosition> = Vec::new();
+    let mut store = |header: String, length: usize| -> Result<()> {
+        record_order.push(store_input_record(&mut genomes, &header, length, labelled)?);
+        Ok(())
+    };
+    match source {
+        ReferenceSource::Fasta(_) => scan_records(source.open()?, source, store)?,
+        // The genomes are read and checked side by side, and stored in their order.
+        ReferenceSource::Genomes(folder) => {
+            let scanned = folder.scan(|reader| {
+                let mut records = Vec::new();
+                scan_records(reader, source, |header, length| {
+                    records.push((header, length));
+                    Ok(())
+                })?;
+                Ok(records)
+            })?;
+            for (header, length) in scanned.into_iter().flatten() {
+                store(header, length)?;
+            }
+        }
     }
     if genomes.is_empty() {
         bail!("reference FASTA contains no records");
@@ -1311,7 +1333,7 @@ fn read_reference_fasta(
     })
 }
 
-fn open_text_reader(path: &Path) -> Result<Box<dyn Read>> {
+fn open_text_reader(path: &Path) -> Result<Box<dyn Read + Send>> {
     let file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
     if path.extension().map(|ext| ext == "gz").unwrap_or(false) {
         Ok(Box::new(flate2::read::MultiGzDecoder::new(file)))
@@ -1879,7 +1901,7 @@ fn build_direct_reference_metadata(records: Vec<SelectedRecord>) -> Result<Vec<R
 
 fn write_metam_reference(
     path: &Path,
-    source_fasta: &Path,
+    source: &ReferenceSource,
     records: Vec<SelectedRecord>,
     force_sampled_field: bool,
     labelled: bool,
@@ -1906,7 +1928,7 @@ fn write_metam_reference(
     // written FASTA (source order), which is the order the index stores.
     let mut references = Vec::with_capacity(record_count);
     stream_selected_reference_records(
-        source_fasta,
+        source,
         &mut selected_by_source,
         &mut writer,
         &mut references,
@@ -1935,22 +1957,20 @@ struct PreparedRecord {
 }
 
 fn stream_selected_reference_records(
-    source_fasta: &Path,
+    source: &ReferenceSource,
     selected_by_source: &mut HashMap<(String, String), Vec<PreparedRecord>>,
     writer: &mut dyn Write,
     references: &mut Vec<ReferenceMetadata>,
     labelled: bool,
 ) -> Result<()> {
-    let reader = open_text_reader(source_fasta)?;
-    let reader = BufReader::new(reader);
+    let reader = source.open()?;
     let mut current_key: Option<(String, String)> = None;
     let mut current_header: Option<String> = None;
     let mut capture = false;
     let mut sequence = String::new();
 
     for line in reader.lines() {
-        let line =
-            line.with_context(|| format!("failed reading FASTA {}", source_fasta.display()))?;
+        let line = line.with_context(|| format!("failed reading {source}"))?;
         if let Some(rest) = line.strip_prefix('>') {
             flush_selected_source_record(
                 selected_by_source,
@@ -2090,7 +2110,7 @@ fn metax_reference_name(record: &SelectedRecord, force_sampled_field: bool) -> S
 }
 
 fn run_metam_index(
-    reference_path: &Path,
+    reference: Box<dyn BufRead + Send>,
     index_path: &Path,
     threads: usize,
     options: &MetamIndexOptions,
@@ -2105,7 +2125,6 @@ fn run_metam_index(
         options.progress_interval,
     );
     let mut progress = IndexProgress::new(progress_options);
-    let reference = reference_path.to_string_lossy().to_string();
     let index = index_path.to_string_lossy().to_string();
     let default_temp_parent = index_path
         .parent()
@@ -2119,7 +2138,7 @@ fn run_metam_index(
         );
     }
     let (header, stats) = build_index_file_with_progress(
-        &reference,
+        reference,
         &index,
         options.k,
         options.w,
@@ -2509,7 +2528,7 @@ mod tests {
         options.max_occ = 0;
 
         let error = build_database(
-            fasta.to_str().unwrap(),
+            &ReferenceSource::Fasta(fasta.clone()),
             output.to_str().unwrap(),
             None,
             Some(2),
@@ -2543,7 +2562,7 @@ mod tests {
         let options = test_index_options(Some(directory.path().to_path_buf()));
 
         let error = build_database(
-            fasta.to_str().unwrap(),
+            &ReferenceSource::Fasta(fasta.clone()),
             output.to_str().unwrap(),
             None,
             Some(1),
@@ -2574,7 +2593,7 @@ mod tests {
         let options = test_index_options(None);
 
         let metadata_path = build_database(
-            fasta.to_str().unwrap(),
+            &ReferenceSource::Fasta(fasta.clone()),
             output.to_str().unwrap(),
             None,
             Some(2),
@@ -2632,7 +2651,7 @@ mod tests {
         let source = TaxonomySource::prepare(dump.to_str(), None).unwrap();
 
         build_database(
-            fasta.to_str().unwrap(),
+            &ReferenceSource::Fasta(fasta.clone()),
             output.to_str().unwrap(),
             None,
             Some(2),
@@ -2687,7 +2706,7 @@ mod tests {
         write_interleaved_fasta(&fasta, "");
         write_test_dump(&dump);
         build_database(
-            fasta.to_str().unwrap(),
+            &ReferenceSource::Fasta(fasta.clone()),
             output.to_str().unwrap(),
             None,
             Some(2),
@@ -2733,7 +2752,7 @@ mod tests {
         .unwrap();
         write_test_dump(&dump);
         build_database(
-            fasta.to_str().unwrap(),
+            &ReferenceSource::Fasta(fasta.clone()),
             output.to_str().unwrap(),
             None,
             Some(1),
@@ -2765,7 +2784,7 @@ mod tests {
         let source = TaxonomySource::prepare(dump.to_str(), None).unwrap();
 
         let error = build_database(
-            fasta.to_str().unwrap(),
+            &ReferenceSource::Fasta(fasta.clone()),
             output.to_str().unwrap(),
             None,
             Some(1),
@@ -2820,7 +2839,7 @@ mod tests {
         let output = directory.path().join("database");
         write_interleaved_fasta(&fasta, g1_size);
         build_database(
-            fasta.to_str().unwrap(),
+            &ReferenceSource::Fasta(fasta.clone()),
             output.to_str().unwrap(),
             subsample,
             Some(2),
@@ -2921,7 +2940,7 @@ mod tests {
         write_interleaved_fasta(&fasta, g1_size);
         std::fs::write(&table, types).unwrap();
         let built = build_database(
-            fasta.to_str().unwrap(),
+            &ReferenceSource::Fasta(fasta.clone()),
             output.to_str().unwrap(),
             subsample,
             Some(2),
@@ -3238,7 +3257,7 @@ mod tests {
             .collect::<String>();
         std::fs::write(&fasta, text).unwrap();
         build_database(
-            fasta.to_str().unwrap(),
+            &ReferenceSource::Fasta(fasta.clone()),
             output.to_str().unwrap(),
             None,
             Some(2),
@@ -3300,7 +3319,7 @@ mod tests {
             .collect::<String>();
         std::fs::write(&fasta, text).unwrap();
         let error = build_database(
-            fasta.to_str().unwrap(),
+            &ReferenceSource::Fasta(fasta.clone()),
             output.to_str().unwrap(),
             None,
             Some(2),
@@ -3329,10 +3348,14 @@ mod tests {
         );
         // A '|' in a label breaks the header; the error says how to write labels.
         std::fs::write(&fasta, ">A|c1|g:G|1;s:S|1000\nACGT\n").unwrap();
-        let error = read_reference_fasta(&fasta, &ReferenceTypes::default(), true)
-            .err()
-            .unwrap()
-            .to_string();
+        let error = read_reference_fasta(
+            &ReferenceSource::Fasta(fasta.clone()),
+            &ReferenceTypes::default(),
+            true,
+        )
+        .err()
+        .unwrap()
+        .to_string();
         assert!(
             error.contains("replace '|', ';', ':' and whitespace"),
             "{error}"

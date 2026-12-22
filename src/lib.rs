@@ -1066,7 +1066,7 @@ impl MetaxApp {
 
 #[allow(clippy::too_many_arguments)]
 pub fn build_index(
-    fasta: &str,
+    reference: &crate::db::ReferenceSource,
     outdir: &str,
     subsample: Option<f64>,
     threads: Option<usize>,
@@ -1091,7 +1091,7 @@ pub fn build_index(
         min_length,
     });
     build_database(
-        fasta,
+        reference,
         outdir,
         params,
         threads,

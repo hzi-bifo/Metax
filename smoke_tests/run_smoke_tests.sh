@@ -779,4 +779,35 @@ assert_label_error labels_index_dump "cannot be used with" index "$WORK/labels.f
   "${LABEL_INDEX_ARGS[@]}" --dmp-dir "$WORK/tax"
 assert_label_error labels_attach "names its taxa by labels" attach-taxonomy -d "$WORK/db_labels" --dmp-dir "$WORK/tax"
 
+# A folder of genomes with the tables of GTDB-Tk gives the database of the FASTA
+# with the same genomes and lineages; genomes without a classification are left
+# out and listed.
+mkdir -p "$WORK/genomes" "$WORK/gtdbtk_out/classify"
+printf '>contig1 first\n%s' "$REF_SEQ" | gzip >"$WORK/genomes/bin.1.fa.gz"
+printf '>contig1\n%s\n' "$REF_SEQ" >"$WORK/genomes/bin.2.fas"
+printf '>contig1\n%s\n' "$REF_SEQ" >"$WORK/genomes/bin.3.fna"
+printf 'user_genome\tclassification\nbin.1\td__Bacteria;g__GGB1;s__GGB1 one\nbin.2\td__Bacteria;g__GGB1;s__\n' \
+  >"$WORK/gtdbtk_out/classify/gtdbtk.bac120.summary.tsv"
+cat >"$WORK/gtdbtk.fa" <<EOF
+>bin.1|contig1|d:Bacteria;g:GGB1;s:GGB1_one
+$REF_SEQ
+>bin.2|contig1|d:Bacteria;g:GGB1
+$REF_SEQ
+EOF
+GENOME_INPUT=(--genomes "$WORK/genomes" --gtdbtk "$WORK/gtdbtk_out")
+run_metax index "$WORK/gtdbtk.fa" -o "$WORK/db_gtdbtk_fasta" "${LABEL_INDEX_ARGS[@]}"
+run_metax index "${GENOME_INPUT[@]}" -x fas -o "$WORK/db_gtdbtk/" "${LABEL_INDEX_ARGS[@]}"
+cmp <(gzip -dc "$WORK/db_gtdbtk/metax_db.tsv.gz") <(gzip -dc "$WORK/db_gtdbtk_fasta/metax_db.tsv.gz")
+[[ "$(tail -n +2 "$WORK/db_gtdbtk.left_out.tsv")" == $'bin.3\tnot in the GTDB-Tk tables' ]]
+run_metax profile --db "$WORK/db_gtdbtk" -i "$WORK/se.fq" -o "$WORK/gtdbtk" -t 2 --temp-dir "$WORK/stage" \
+  --min-identity 0.90 --mapped-len 50 --min-mapped-fraction 0.50
+assert_label_error gtdbtk_missing "--gtdbtk" index --genomes "$WORK/genomes" -o "$WORK/db_gtdbtk_bad" -t 2
+assert_label_error gtdbtk_fasta "cannot be used with" index "$WORK/gtdbtk.fa" "${GENOME_INPUT[@]}" -o "$WORK/db_gtdbtk_bad" -t 2
+assert_label_error gtdbtk_table_only "cannot be used with" index "$WORK/gtdbtk.fa" --gtdbtk "$WORK/gtdbtk_out" --no-taxdmp \
+  -o "$WORK/db_gtdbtk_bad" -t 2
+assert_label_error gtdbtk_dump "cannot be used with" index "${GENOME_INPUT[@]}" --dmp-dir "$WORK/tax" -o "$WORK/db_gtdbtk_bad" -t 2
+assert_label_error gtdbtk_tables "no GTDB-Tk summary table" index --genomes "$WORK/genomes" --gtdbtk "$WORK/tax" \
+  -o "$WORK/db_gtdbtk_bad" -t 2
+assert_not_exists "$WORK/db_gtdbtk_bad"
+
 echo "Metax smoke tests passed: $WORK"

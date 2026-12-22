@@ -1258,7 +1258,7 @@ where
             .with_context(|| format!("failed to create {}", ref_store_path.display()))?,
     );
     let partitioned = partition_references_parallel(
-        ref_path,
+        open_reader(ref_path)?,
         k,
         w,
         seed_mode,
@@ -1365,7 +1365,7 @@ where
 
 #[allow(clippy::too_many_arguments)]
 pub fn build_index_file_with_progress<F>(
-    ref_path: &str,
+    reference: Box<dyn BufRead + Send>,
     out_path: &str,
     k: usize,
     w: usize,
@@ -1418,7 +1418,7 @@ where
             .with_context(|| format!("failed to create {}", ref_store_path.display()))?,
     );
     let partitioned = partition_references_parallel(
-        ref_path,
+        reference,
         k,
         w,
         seed_mode,
@@ -1676,7 +1676,7 @@ fn write_raw_seed<W: Write>(writer: &mut W, raw: RawSeed) -> Result<()> {
 
 #[allow(clippy::too_many_arguments)]
 fn partition_references_parallel<F>(
-    ref_path: &str,
+    reference: Box<dyn BufRead + Send>,
     k: usize,
     w: usize,
     seed_mode: SeedMode,
@@ -1692,7 +1692,7 @@ fn partition_references_parallel<F>(
 where
     F: FnMut(BuildProgress),
 {
-    let mut reader = FastaReader::new(open_reader(ref_path)?);
+    let mut reader = FastaReader::new(reference);
     let mut seen_ids = HashSet::new();
     let mut stats = PartitionedReferenceStats::default();
 

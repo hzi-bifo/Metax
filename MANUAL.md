@@ -186,7 +186,7 @@ Rules:
 - A label holds only letters, digits, `_`, `.` and `-`. Write the tokens from the highest rank down, as above; any order is read the same, and the database stores them in this order.
 - A taxon is its rank and label: `o:Bacteria_unclassified` and `f:Bacteria_unclassified` are two taxa, so a placeholder may repeat down one lineage, as in `d:Bacteria;p:Bacteria_unclassified;c:Bacteria_unclassified;g:GGB1;s:SGB1`.
 - Every token above a taxon in a header is its ancestor at that rank, over all genomes: `bin_77` above takes the lineage that the other genomes give `s:SGB15091`. A taxon has at most one ancestor at each rank, also through its descendants: when `s:S1` lies in `g:G1` in one genome and in `f:F2` in another, `g:G1` lies in `f:F2`, and a genome that puts `g:G1` in another family is an error. Ranks may be left out where they are not known.
-- Lineages written as `x__Name`, as GTDB and other catalogues write them, are not read as they are: write each rank as `x:Name` (§3.5 converts GTDB-Tk output). A lineage that writes the domain as `k__` gives it as `d:` here (`k:` is the kingdom, a rank below the domain).
+- Lineages written as `x__Name`, as GTDB and other catalogues write them, are not read as they are: write each rank as `x:Name` (§3.5: `metax index` does this itself for genomes classified by GTDB-Tk). A lineage that writes the domain as `k__` gives it as `d:` here (`k:` is the kingdom, a rank below the domain).
 - Numbers alone are labels too, but a FASTA that mixes numbers and labels is rejected: NCBI taxids are indexed with their dump, without `--no-taxdmp`.
 
 Problems stop the index before it is built: labels with other characters, with a replacement (each run of other characters as one `_`, none at the ends) and a note when the replacement is already a label of that rank or would also replace another; empty labels; numbers among labels; and taxa with two ancestors at one rank. The message lists up to 20 genomes of each kind with the problem and its fix, and `<output>.label_problems.tsv` beside the output folder lists every one, with the columns `kind`, `genome`, `token`, `problem` and `fix`. A `|` or `;` inside a label breaks the header or its tokens and is reported as such; a `|` in the last label of a header without a genome size reads as a genome size.
@@ -195,99 +195,21 @@ Problems stop the index before it is built: labels with other characters, with a
 
 `metax profile --no-taxdmp` profiles a database of NCBI taxids without its dump, for example offline: each reference's terminal taxid is a taxon of the rank its prefix gives, and its strain taxid a strain below it. Names are the taxids, and merged and deleted taxids are not resolved. A reference labelled at genus or a higher rank is reported at that rank, and there are no common-ancestor rows above species. It does not go with `--dmp-dir`, `--skip-missing-taxa` or `--host`.
 
-### 3.5 Genomes classified by GTDB-Tk, step by step
+### 3.5 Build a database from GTDB-Tk results
 
-You have a folder of genomes, such as metagenome-assembled genomes or isolates, and GTDB-Tk has classified them. This walk-through makes a Metax database from them:
+#### Quick start
 
-1. look at the classifications of GTDB-Tk;
-2. run the script `gtdbtk_to_metax.py`, printed at the end of this section: it writes all genomes into one FASTA file and puts the GTDB lineage of each genome into its headers;
-3. build the database from that FASTA with `metax index`;
-4. profile samples with `metax profile`.
-
-The GTDB names become labels (§3.4), so no taxonomy dump is needed. This needs Metax 2.1.4 or later; for an earlier version, see "GTDB taxids instead of labels" below.
-
-**What you need**
-
-- The folder of genomes that GTDB-Tk classified: one FASTA file per genome with all its contigs, plain or gzipped (`bin.1.fa`, `bin.2.fa.gz`, ...).
-- The summary tables of that GTDB-Tk run. `gtdbtk classify_wf --genome_dir genomes --out_dir gtdbtk_out ...` writes them into its output folder: `gtdbtk_out/gtdbtk.bac120.summary.tsv` for bacteria and `gtdbtk_out/gtdbtk.ar53.summary.tsv` for archaea (`ar122` before GTDB-Tk 2). They come from your own run; nothing is downloaded from the GTDB website. A run without archaeal genomes may write no archaeal table. Two columns are used: `user_genome` and `classification`. The names in `user_genome` must be the names of the genome files without their extension; GTDB-Tk writes them so, unless a batch file gave other names.
-- Nothing else: the genomes are indexed whole, with all their contigs (§4.1). Marker genes (§4.3) are not needed.
-
-**Step 1. Look at the classifications**
+You have a folder of genomes, one FASTA file per genome (`genomes/`), and GTDB-Tk's output folder for them (`gtdbtk_out/`):
 
 ```bash
-cut -f 1,2 gtdbtk_out/gtdbtk.bac120.summary.tsv gtdbtk_out/gtdbtk.ar53.summary.tsv | grep -v '^user_genome'
+# 1. Build the database
+metax index --genomes genomes/ --gtdbtk gtdbtk_out/ -o database -t 20
+
+# 2. Profile a sample
+metax profile -d database -i sample_R1.fastq.gz -I sample_R2.fastq.gz -o sample -t 20
 ```
 
-```text
-bin.1	d__Bacteria;p__Pseudomonadota;c__Gammaproteobacteria;o__Enterobacterales;f__Enterobacteriaceae;g__Escherichia;s__Escherichia coli
-bin.2	d__Bacteria;p__Pseudomonadota;c__Gammaproteobacteria;o__Enterobacterales;f__Enterobacteriaceae;g__Escherichia;s__Escherichia coli
-bin.3	d__Bacteria;p__Campylobacterota;c__Campylobacteria;o__Campylobacterales;f__Campylobacteraceae;g__Campylobacter_D;s__Campylobacter_D jejuni
-bin.4	d__Bacteria;p__Bacillota;c__Bacilli;o__Lactobacillales;f__Streptococcaceae;g__Streptococcus;s__
-bin.5	d__Bacteria;p__Bacillota;c__Bacilli;o__Staphylococcales;f__Staphylococcaceae;g__;s__
-bin.6	Unclassified Bacteria
-bin.7	Unclassified
-```
-
-GTDB-Tk leaves a rank empty (`g__`, `s__`) where the genome is new at that rank. It writes `Unclassified Bacteria` or `Unclassified Archaea` for a genome with too few marker genes to be placed further, and `Unclassified` for one without marker genes or whose genes could not be called. Metax does not read these lineages as they are: a header with `d__Bacteria` stops `metax index` with "taxonomy token 'd__Bacteria' is missing ':'". Step 2 converts them.
-
-**Step 2. Write one FASTA with Metax headers**
-
-Save the script at the end of this section as `gtdbtk_to_metax.py`; it needs Python 3 and no packages. Give it the genome folder, the output file and the summaries (only `--bac` or only `--ar` when GTDB-Tk wrote one table):
-
-```bash
-python3 gtdbtk_to_metax.py genomes -o catalogue.fna.gz \
-  --bac gtdbtk_out/gtdbtk.bac120.summary.tsv --ar gtdbtk_out/gtdbtk.ar53.summary.tsv
-gzip -dc catalogue.fna.gz | grep '>' | head
-```
-
-```text
-left out, Unclassified: bin.7
-6 genomes written to catalogue.fna.gz
->bin.1|NC_000913.3|d:Bacteria;p:Pseudomonadota;c:Gammaproteobacteria;o:Enterobacterales;f:Enterobacteriaceae;g:Escherichia;s:Escherichia_coli
-...
->bin.3|NC_002163.1|d:Bacteria;p:Campylobacterota;c:Campylobacteria;o:Campylobacterales;f:Campylobacteraceae;g:Campylobacter_D;s:Campylobacter_D_jejuni
->bin.4|NZ_CP008926.1|d:Bacteria;p:Bacillota;c:Bacilli;o:Lactobacillales;f:Streptococcaceae;g:Streptococcus
->bin.5|NZ_CP061029.1|d:Bacteria;p:Bacillota;c:Bacilli;o:Staphylococcales;f:Staphylococcaceae
->bin.6|NC_008229.1|d:Bacteria
->bin.6|NC_008230.1|d:Bacteria
-```
-
-The output is gzipped when its name ends in `.gz`. While the script runs, the file is called `catalogue.fna.gz.partial`; one left behind under that name is incomplete.
-
-How the script makes the header `>genome|contig|lineage` (§3.2, §3.4) of every contig:
-
-- `x__Name` becomes `x:Name`. A space, or any other character that is not a letter, a digit, `_`, `.` or `-`, becomes `_`: `s__Escherichia coli` becomes `s:Escherichia_coli`. GTDB suffixes such as `_D` stay part of the name.
-- Empty ranks are left out, so a genome is labelled down to its lowest named rank.
-- `Unclassified Bacteria` and `Unclassified Archaea` become `d:Bacteria` and `d:Archaea`. A genome that is `Unclassified`, missing from the summaries or without a sequence is left out and named on the screen.
-- The contig is the first word of its FASTA header.
-- The genome is its name in the summaries.
-
-Which genome files the script reads:
-
-| Option | Files read |
-| --- | --- |
-| none | `.fna`, `.fa` and `.fasta`, and each of them gzipped (`.fna.gz`, `.fa.gz`, `.fasta.gz`) |
-| `-x fas` | all of these, and also `.fas` and `.fas.gz` |
-| `-x fas -x contigs` | all of these, and also `.fas`, `.fas.gz`, `.contigs` and `.contigs.gz` |
-
-`-x` adds an extension to those always read; give it once for each further one. Gzipped files need no option. Files with any other extension are skipped.
-
-**Step 3. Build the index**
-
-```bash
-metax index catalogue.fna.gz -o db_catalogue --no-taxdmp -t 20
-metax info --db db_catalogue
-```
-
-With `--no-taxdmp` the lineages are labels: no taxonomy dump is read or downloaded. `metax info` reports the line `taxonomy labels` and the number of label taxa, `label_taxa` (20 here). When a label breaks a rule of §3.4, for example a genus placed in two families, the index stops before it is built, and `db_catalogue.label_problems.tsv` lists every problem with its fix.
-
-**Step 4. Profile**
-
-```bash
-metax profile -d db_catalogue -i sample_R1.fastq.gz -I sample_R2.fastq.gz -o sample -t 20
-```
-
-No taxonomy option is needed. Taxa are named by their labels, and the taxid column holds their tokens. The first six columns of the profile of a sample simulated from the six genomes:
+The profile, `sample.profile.txt`, names the taxa as GTDB does (first six columns):
 
 ```text
 #name                   taxid                     rank     reads         depth    abundance
@@ -298,135 +220,38 @@ Bacteria                d:Bacteria                domain   15575.00000   1.49985
 Staphylococcaceae       f:Staphylococcaceae       family   25215.00000   1.49983  12.86034
 ```
 
-How the genomes become rows:
+No taxonomy dump and no other option is needed. For long reads, see §5.1. This needs Metax 2.1.4 or later.
 
-- `bin.1` and `bin.2` share a species label, so they are one species, `Escherichia_coli`, with one row. With `--strain`, genome rows take the place of the species row, one for each genome that the reads support (§7.9): named `Escherichia_coli bin.1` with the species token `s:Escherichia_coli` as its taxid, or by its `t:` label (name and taxid) when the header has one.
-- A genome without a species is a unit of its lowest named rank: `bin.4` is reported at genus `Streptococcus`, `bin.5` at family `Staphylococcaceae` and `bin.6` at domain `Bacteria`; the decisions table (§6.2) says "its references are labelled only at genus" and so on. All genomes that end in the same label form one unit: two new species of one genus, both written `g:Streptococcus`, give one genus row. To report them apart, give each species cluster a label of its own, for example the clusters of a dereplication at 95 % ANI: `...;g:Streptococcus;s:Streptococcus_cluster_12`.
-- Rows above species (§7.8) follow the lineages.
+#### Details
 
-**Host reads.** `--host` needs NCBI taxids, so a database of labels cannot use it (§5.6). Remove the host reads before profiling, or add the host genome to the catalogue with a label of its own, for example `>GRCh38|chr1|d:Eukaryota;s:Homo_sapiens` for each chromosome, so that its reads have a genome to map to; a human genome adds about 3 Gbp to the index.
+**Genome files.** Files ending in `.fna`, `.fa` or `.fasta` are read, plain or gzipped. `-x fas` also reads `.fas` and `.fas.gz`; repeat `-x` for more extensions. The file names without extension must be the names in the column `user_genome` of GTDB-Tk's tables, as GTDB-Tk writes them unless a batch file gave other names.
 
-**GTDB taxids instead of labels.** The pre-built GTDB databases (§3.1) name taxa by taxids of a dump made from GTDB with TaxonKit. You need this only when a catalogue must have the same taxids. Use the dump of the GTDB release that GTDB-Tk's reference data comes from (for example from the gtdb-taxdump project, or made with `taxonkit create-taxdump --gtdb`), write each genome's lowest named rank as its taxid (`s:<taxid>`, or `g:<taxid>` for a genome without a species), and index with `--dmp-dir` set to that dump instead of `--no-taxdmp`. Each name must be in that dump: names of another GTDB release can be missing or different. This route also works before Metax 2.1.4; with 2.1.4 or later, labels need none of it.
+**GTDB-Tk tables.** `--gtdbtk` takes the output folder of GTDB-Tk 1 or 2, or a summary table itself (`gtdbtk.bac120.summary.tsv`, `gtdbtk.ar53.summary.tsv`). Repeat it for several runs. Every GTDB release works, but use one release for all genomes of a database: releases rename and move taxa, and a genus that lies in two families stops the index (§3.4).
 
-**The script `gtdbtk_to_metax.py`**
+**Names.** The GTDB names become labels (§3.4): `s__Escherichia coli` becomes `s:Escherichia_coli`. `--no-taxdmp` is implied, and `--dmp-dir` cannot be given. All other options of `metax index` (§4.4) work as with a FASTA.
 
-```python
-#!/usr/bin/env python3
-"""Write genomes classified by GTDB-Tk as one FASTA with Metax label headers (Metax 2.1.4 or later).
+**Genomes without a species name.** A genome is reported at its lowest named rank: with `g__Streptococcus;s__` at genus `Streptococcus`, with `Unclassified Bacteria` at domain `Bacteria`. New species of one genus therefore share one row. To report them apart, give each a species name of its own in the table, for example `s__Streptococcus_cluster_12`.
 
-Example:
-  python3 gtdbtk_to_metax.py genomes -o catalogue.fna.gz \\
-    --bac gtdbtk_out/gtdbtk.bac120.summary.tsv --ar gtdbtk_out/gtdbtk.ar53.summary.tsv
-"""
-import argparse
-import gzip
-import os
-import re
-import sys
+**Several genomes of one species** give one species row. With `--strain`, each genome that the reads support has its own row (§7.9).
 
+**Genomes left out.** Genomes that are `Unclassified`, missing from the tables or without a sequence are left out, and so are names in the tables without a file. `<output>.left_out.tsv` lists them with the reason. Contradictions, such as two files or two classifications for one genome, stop the index with a message.
 
-def extension(text):
-    """fas from fas, .fas or fas.gz."""
-    name = re.sub(r"\.gz$", "", text.lstrip("."))
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+", name):
-        raise argparse.ArgumentTypeError(f"'{text}': give one extension per -x, such as -x fas -x contigs")
-    return name
+**Speed.** When the output folder lies on network storage, set `--temp-dir` to a folder on a local disk: writing the temporary files otherwise takes most of the time.
 
+**Host reads.** `--host` needs NCBI taxids and cannot be used with this database (§5.6). Remove the host reads before profiling, or add the host genome to the folder, with its lineage in a table of its own given by a further `--gtdbtk`:
 
-parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-parser.add_argument("genome_dir", help="folder with one FASTA file per genome, plain or gzipped")
-parser.add_argument("-o", "--output", required=True, help="FASTA to write; gzipped when the name ends in .gz")
-parser.add_argument("--bac", help="GTDB-Tk summary of the bacteria (gtdbtk.bac120.summary.tsv)")
-parser.add_argument("--ar", help="GTDB-Tk summary of the archaea (gtdbtk.ar53.summary.tsv)")
-parser.add_argument("-x", "--extension", action="append", default=[], type=extension,
-                    help="also read files with this extension, besides fna, fa and fasta, which are always read, "
-                         "plain or gzipped; repeat it for more (-x fas -x contigs)")
-args = parser.parse_args()
-if not (args.bac or args.ar):
-    parser.error("give --bac, --ar or both")
-extensions = args.extension + ["fna", "fa", "fasta"]
-
-# GTDB-Tk names each genome by its file name without the extension.
-lineage = {}
-for path in filter(None, (args.bac, args.ar)):
-    with open(path) as table:
-        columns = table.readline().rstrip("\n").split("\t")
-        genome, classification = columns.index("user_genome"), columns.index("classification")
-        for line in table:
-            row = line.rstrip("\n").split("\t")
-            lineage[row[genome]] = row[classification]
-
-
-def genome_id(file):
-    """The genome's name in the summaries; GTDB-Tk run with -x gz cuts off only the .gz."""
-    name = file[:-3] if file.endswith(".gz") else file
-    names = [name[: -len(extension) - 1] for extension in extensions if name.endswith("." + extension)]
-    return next((known for known in names + [name] if known in lineage), names[0] if names else None)
-
-
-def tokens(classification):
-    """d__Bacteria;...;s__Escherichia coli -> d:Bacteria;...;s:Escherichia_coli; None without a taxonomy."""
-    if classification in ("Unclassified Bacteria", "Unclassified Archaea"):
-        return "d:" + classification.split()[1]
-    if "__" not in classification:  # Unclassified, N/A
-        return None
-    named = []
-    for rank in classification.split(";"):
-        prefix, name = rank.split("__", 1)
-        name = re.sub(r"[^A-Za-z0-9_.-]+", "_", name).strip("_")
-        if name:  # unassigned ranks (g__, s__) are left out
-            named.append(f"{prefix}:{name}")
-    return ";".join(named)
-
-
-files = {}
-for file in sorted(os.listdir(args.genome_dir)):
-    genome = genome_id(file)
-    if genome is None:
-        continue
-    if genome in files:
-        sys.exit(f"two files for genome {genome}: {files[genome]} and {file}")
-    files[genome] = file
-missing = sorted(set(lineage) - set(files))
-if missing:
-    print(f"{len(missing)} genomes of the summaries have no file, for example {missing[0]}", file=sys.stderr)
-
-written = 0
-partial = args.output + ".partial"  # renamed once complete
-with (gzip.open(partial, "wt", compresslevel=1) if args.output.endswith(".gz") else open(partial, "w")) as out:
-    for genome, file in files.items():
-        if genome not in lineage:
-            print(f"left out, not in the summaries: {genome}", file=sys.stderr)
-            continue
-        taxonomy = tokens(lineage[genome])
-        if taxonomy is None:
-            print(f"left out, {lineage[genome]}: {genome}", file=sys.stderr)
-            continue
-        path = os.path.join(args.genome_dir, file)
-        contigs = 0
-        with (gzip.open(path, "rt") if file.endswith(".gz") else open(path)) as fasta:
-            for line in fasta:
-                if line.startswith(">"):
-                    contigs += 1
-                    contig = (line[1:].split() or [f"contig_{contigs}"])[0].replace("|", "_")
-                    line = f">{genome}|{contig}|{taxonomy}"
-                out.write(line.rstrip() + "\n")  # the last line of a file may lack its line end
-        if contigs:
-            written += 1
-        else:
-            print(f"left out, no sequence: {genome}", file=sys.stderr)
-if not written:
-    os.remove(partial)
-    sys.exit("no genome written: do the file names match the user_genome column? (see -x)")
-os.replace(partial, args.output)
-print(f"{written} genomes written to {args.output}", file=sys.stderr)
+```text
+user_genome	classification
+GRCh38	d__Eukaryota;s__Homo sapiens
 ```
+
+**GTDB taxids instead of names.** Only when a database must have the same taxids as the pre-built GTDB databases (§3.1): write a FASTA with the headers of §3.2 and each genome's lowest named rank as its taxid in a dump of the same GTDB release (from the gtdb-taxdump project, or made with `taxonkit create-taxdump --gtdb`), and index it with `--dmp-dir` set to that dump.
 
 ## 4. Build an Index
 
 ### 4.1 Full reference index
 
-The FASTA has the headers of §3.2. For a catalogue without NCBI taxids, such as genomes classified by GTDB-Tk, see §3.4 and the walk-through in §3.5.
+The FASTA has the headers of §3.2. For a catalogue without NCBI taxids, see §3.4. A folder of genomes classified by GTDB-Tk is indexed without a FASTA of this kind (§3.5).
 
 ```bash
 metax index renamed_genomes.fa -o db -t 20

@@ -68,7 +68,10 @@ fn parse_positive_float(s: &str) -> Result<f64, String> {
     Ok(value)
 }
 
-use metax::db::{MetamIndexOptions, ReferenceType, ReferenceTypes, DEFAULT_SEED_CHUNK_MIB};
+use metax::db::{
+    parse_extension, GenomeFolder, MetamIndexOptions, ReferenceSource, ReferenceType,
+    ReferenceTypes, DEFAULT_SEED_CHUNK_MIB,
+};
 use metax::mapper::mapper_options_help;
 use metax::mapper::tsv::load_mapping_run_metadata;
 use metax::profiler::{Host, ProfileMode};
@@ -121,7 +124,7 @@ enum Commands {
     #[command(
         display_order = 2,
         long_about = "Validate a reference FASTA, build the mapping index, and write the genome/taxonomy metadata required by 'metax profile'. Optional fractional indexing samples large genomes reproducibly before index construction.",
-        after_help = "Examples:\n  Full database:       metax index references.fna.gz -o DB -t 20\n  Fractional database: metax index references.fna.gz -o DB -t 20 -f 0.10"
+        after_help = "Examples:\n  Full database:       metax index references.fna.gz -o DB -t 20\n  Fractional database: metax index references.fna.gz -o DB -t 20 -f 0.10\n  GTDB-Tk's genomes:   metax index --genomes genomes/ --gtdbtk gtdbtk_out/ -o DB -t 20"
     )]
     Index(IndexArgs),
 
@@ -683,9 +686,42 @@ struct ProfileArgs {
 struct IndexArgs {
     #[arg(
         value_name = "REFERENCE_FASTA",
-        help = "Reference FASTA to index. Headers: genome|contig|taxonomy[|genome_size], the taxonomy as rank:taxid tokens separated by ';' (rank:label with --no-taxdmp). Gzip input is supported."
+        required_unless_present = "genomes",
+        help = "Reference FASTA to index. Headers: genome|contig|taxonomy[|genome_size], the taxonomy as rank:taxid tokens separated by ';' (rank:label with --no-taxdmp). Gzip input is supported. Or give --genomes and --gtdbtk."
     )]
-    fasta: String,
+    fasta: Option<String>,
+
+    #[arg(
+        long = "genomes",
+        value_name = "DIR",
+        conflicts_with = "fasta",
+        requires = "gtdbtk",
+        help_heading = "Input and output",
+        help = "Index the genomes of a folder that GTDB-Tk has classified, in place of a reference FASTA: one FASTA file per genome, ending in .fna, .fa or .fasta, plain or with .gz. Needs --gtdbtk. The GTDB names become labels, as with --no-taxdmp, which need not be given. A genome that cannot be used is left out, with the reason in OUTPUT.left_out.tsv."
+    )]
+    genomes: Option<String>,
+
+    #[arg(
+        long = "gtdbtk",
+        value_name = "DIR",
+        requires = "genomes",
+        conflicts_with_all = ["fasta", "dmp_dir"],
+        help_heading = "Input and output",
+        help = "GTDB-Tk's output folder with its summary tables (such as gtdbtk.bac120.summary.tsv and gtdbtk.ar53.summary.tsv) for the genomes of --genomes, or one such table. Repeat it for several runs or tables."
+    )]
+    gtdbtk: Vec<PathBuf>,
+
+    #[arg(
+        short = 'x',
+        long = "extension",
+        value_name = "EXT",
+        requires = "genomes",
+        conflicts_with = "fasta",
+        value_parser = parse_extension,
+        help_heading = "Input and output",
+        help = "Another extension of the files of --genomes, read besides fna, fa and fasta, plain or with .gz. Repeat it for more (-x fas -x contigs)."
+    )]
+    extensions: Vec<String>,
 
     #[arg(
         short = 'o',
@@ -1262,9 +1298,21 @@ fn main() -> Result<()> {
                 args.reference_type_table.is_some(),
                 args.fraction,
             );
-            // Build mapping index from reference FASTA
+            let (reference, labelled) = match (&args.fasta, &args.genomes) {
+                (_, Some(genomes)) => {
+                    let folder = GenomeFolder::new(
+                        Path::new(genomes),
+                        &args.gtdbtk,
+                        &args.extensions,
+                        args.threads.unwrap_or(1),
+                    )?;
+                    (ReferenceSource::Genomes(folder), true)
+                }
+                (Some(fasta), None) => (ReferenceSource::from(fasta.as_str()), args.no_taxdmp),
+                (None, None) => bail!("give a reference FASTA, or --genomes and --gtdbtk"),
+            };
             build_index(
-                &args.fasta,
+                &reference,
                 &args.outdir,
                 args.fraction,
                 args.threads,
@@ -1290,7 +1338,7 @@ fn main() -> Result<()> {
                     progress_interval: args.progress_interval,
                 },
                 args.dmp_dir.as_deref(),
-                args.no_taxdmp,
+                labelled,
             )?;
             if mixed_types_possible {
                 report_genera_with_both_types(Path::new(&args.outdir))?;
@@ -2364,7 +2412,7 @@ mod tests {
         let Commands::Index(args) = cli.command else {
             panic!("expected index command");
         };
-        assert_eq!(args.fasta, "reference.fa.gz");
+        assert_eq!(args.fasta.as_deref(), Some("reference.fa.gz"));
         assert_eq!(args.outdir, "db");
         assert_eq!(args.threads, Some(8));
         assert_eq!(args.temp_dir.as_deref(), Some("/local/scratch"));
