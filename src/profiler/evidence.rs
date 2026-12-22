@@ -220,6 +220,9 @@ pub(crate) struct PresenceAssembly {
 pub(crate) struct EvidenceCoverage {
     pub(crate) count: usize,
     pub(crate) depth: f64,
+    /// Depth of both mates of a pair, which breadth and its expectation
+    /// count; the depth of single reads.
+    pub(crate) read_depth: f64,
     pub(crate) breadth: f64,
     pub(crate) expected_breadth: f64,
     pub(crate) fixed_chunk: f64,
@@ -234,6 +237,48 @@ pub(crate) struct EvidenceCoverage {
     /// Share of genome windows that the reads reach; measured only for
     /// the even-coverage test and when there are enough reads.
     pub(crate) window_spread: Option<f64>,
+    /// The expectations are those of the sample's GC curve
+    /// (`--pcr-amplified`), not of reads placed evenly.
+    pub(crate) gc_curve: bool,
+}
+
+impl EvidenceCoverage {
+    /// This coverage against `expected_breadth` and `expected_flex_chunk`:
+    /// both ratios and their p-values, corrected for `multiple_testing_taxa`
+    /// tests.
+    pub(crate) fn with_expectations(
+        self,
+        expected_breadth: f64,
+        expected_flex_chunk: f64,
+        multiple_testing_taxa: usize,
+    ) -> Self {
+        let oebr = ratio_or_nan(self.breadth, expected_breadth);
+        let coebr = ratio_or_nan(self.flex_chunk, expected_flex_chunk);
+        let tests = multiple_testing_taxa.max(1) as f64;
+        Self {
+            expected_breadth,
+            expected_flex_chunk,
+            oebr,
+            coebr,
+            breadth_pvalue: adjusted_deviation_pvalue(
+                self.count,
+                Some(self.read_depth),
+                self.breadth,
+                expected_breadth,
+                oebr,
+                tests,
+            ),
+            chunk_pvalue: adjusted_deviation_pvalue(
+                self.count,
+                None,
+                self.flex_chunk,
+                expected_flex_chunk,
+                coebr,
+                tests,
+            ),
+            ..self
+        }
+    }
 }
 
 impl PresenceAssembly {
@@ -272,34 +317,16 @@ pub(crate) fn calculate_coverage(
     // contamination and cross-mapping. The ratio floors assume this
     // expectation.
     let expected_flex_chunk = expected_chunk_breadth(genome_size, 2.0, assembly.count as f64);
-    let oebr = ratio_or_nan(breadth, expected_breadth);
-    let coebr = ratio_or_nan(flex_chunk, expected_flex_chunk);
-    let tests = multiple_testing_taxa.max(1) as f64;
-    let breadth_pvalue = adjusted_deviation_pvalue(
-        count,
-        Some(read_depth),
-        breadth,
-        expected_breadth,
-        oebr,
-        tests,
-    );
-    let chunk_pvalue =
-        adjusted_deviation_pvalue(count, None, flex_chunk, expected_flex_chunk, coebr, tests);
     EvidenceCoverage {
         count,
         depth,
+        read_depth,
         breadth,
-        expected_breadth,
         fixed_chunk,
         flex_chunk,
-        expected_flex_chunk,
-        oebr,
-        coebr,
-        breadth_pvalue,
-        chunk_pvalue,
-        marker_genes_hit: None,
-        window_spread: None,
+        ..EvidenceCoverage::default()
     }
+    .with_expectations(expected_breadth, expected_flex_chunk, multiple_testing_taxa)
 }
 
 /// Bases the fragments' reads cover, merged per contig, and the bases that
@@ -397,8 +424,15 @@ pub(crate) fn expected_breadth(depth: f64, count: f64) -> f64 {
 /// is reached when a chunk falls in it.
 #[inline]
 pub(crate) fn expected_chunk_breadth(genome_size: f64, width: f64, count: f64) -> f64 {
-    let bins = (genome_size.sqrt() / width).floor().max(1.0);
+    let bins = chunk_bins(genome_size, width);
     1.0 - (1.0 - 1.0 / bins).powf(count)
+}
+
+/// The bins of [`expected_chunk_breadth`]: `⌊√genome_size / width⌋`, at
+/// least one.
+#[inline]
+pub(crate) fn chunk_bins(genome_size: f64, width: f64) -> f64 {
+    (genome_size.sqrt() / width).floor().max(1.0)
 }
 
 #[inline]

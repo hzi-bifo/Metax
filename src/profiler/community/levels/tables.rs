@@ -148,6 +148,8 @@ pub(super) struct TableHeader {
     pub(super) paired: bool,
     /// `--host`, named only when given.
     pub(super) host: Option<u32>,
+    /// `--pcr-amplified`, named only when given.
+    pub(super) pcr_amplified: bool,
     /// `--estimate-unclassified`, on the profile only.
     pub(super) unclassified: Option<UnclassifiedEstimate>,
 }
@@ -162,6 +164,7 @@ impl TableHeader {
             sequencer: cfg.sequencer,
             paired: cfg.is_paired,
             host: cfg.host.as_ref().map(|host| host.taxid),
+            pcr_amplified: cfg.pcr_amplified,
             unclassified: None,
         }
     }
@@ -175,11 +178,16 @@ impl TableHeader {
         let host = self
             .host
             .map_or_else(String::new, |host| format!("\thost={host}"));
+        let pcr = if self.pcr_amplified {
+            "\tpcr_amplified=true"
+        } else {
+            ""
+        };
         let unclassified = self
             .unclassified
             .map_or_else(String::new, |estimate| estimate.header_fields());
         format!(
-            "#metax_{table}\tversion={}\tdatabase_fingerprint={fingerprint}\tsequencer={}\tpaired={}{host}{unclassified}\n#{}\n",
+            "#metax_{table}\tversion={}\tdatabase_fingerprint={fingerprint}\tsequencer={}\tpaired={}{host}{pcr}{unclassified}\n#{}\n",
             env!("CARGO_PKG_VERSION"),
             self.sequencer,
             self.paired,
@@ -687,7 +695,12 @@ impl Decisions<'_> {
                 won as f64 / candidates.max(1) as f64
             ));
         }
-        tests_in_words(&failed)
+        let words = tests_in_words(&failed);
+        if coverage.gc_curve {
+            format!("{words} under the sample's GC curve")
+        } else {
+            words
+        }
     }
 
     fn species_rows<'n>(&self, names: &'n Names, finals: &FinalRows) -> Vec<DecisionRow<'n>> {
@@ -1232,6 +1245,7 @@ mod tests {
             sequencer: Sequencer::Illumina,
             paired: true,
             host: None,
+            pcr_amplified: false,
             unclassified: None,
         }
     }
@@ -1372,6 +1386,7 @@ mod tests {
             markers: None,
             min_marker_genes: 0,
             low_abundance: false,
+            gc: None,
         };
         let reported = HashMap::from([(1, 10), (2, 20), (4, 40)]);
         let mut outcomes = judged_species(
@@ -1572,6 +1587,7 @@ mod tests {
                     markers: None,
                     min_marker_genes: 0,
                     low_abundance: false,
+                    gc: None,
                 },
                 strain_taxids: &fixture.strain_taxids,
             }),
@@ -1665,6 +1681,17 @@ mod tests {
         let text = with_host.lines("profile", &columns);
         let lines = text.lines().collect::<Vec<_>>();
         assert!(lines[0].ends_with("\tpaired=true\thost=9606"));
+        // With --pcr-amplified: named after the host.
+        let with_pcr = TableHeader {
+            pcr_amplified: true,
+            ..with_host
+        };
+        let first = with_pcr.lines("profile", &columns);
+        assert!(first
+            .lines()
+            .next()
+            .unwrap()
+            .ends_with("\thost=9606\tpcr_amplified=true"));
         assert!(lines[1].ends_with("\testimated_ani\thost_names\thost_taxids\tdiseases"));
         // Every row has a column per name.
         let mut writer = csv::WriterBuilder::new()

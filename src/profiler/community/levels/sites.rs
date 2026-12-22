@@ -32,10 +32,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
-use metam::index::{index_cache_problem, read_index_with_cache, LoadedIndex};
+use metam::index::{read_index_sequences, LoadedIndex};
 use rayon::prelude::*;
 
 use super::consensus::{depth_weighted, Allele};
+use crate::db::DatabaseMetadata;
 use crate::mapper::gzip_members;
 use crate::profiler::genome_diff::compare;
 use crate::profiler::ProfilerConfig;
@@ -112,14 +113,36 @@ pub(super) struct SiteData {
     counted: HashMap<String, Counted>,
     /// Each genome's references (ids of the index) in the database's order.
     references: HashMap<Arc<str>, Vec<u32>>,
-    index: LoadedIndex,
+    index: Arc<LoadedIndex>,
+}
+
+/// The reference sequences of `db` from its index's memory-mapped cache, whose references are
+/// the database's in its order. An error when the cache cannot be used; it is not built here.
+pub(super) fn open_index(db: &DatabaseMetadata) -> Result<LoadedIndex> {
+    let index_path = db.metam_index.to_string_lossy().to_string();
+    let cache = format!("{index_path}.metamcache");
+    let index = read_index_sequences(&index_path, &cache)
+        .with_context(|| format!("the index cache {cache} cannot be used"))?;
+    if index.reference_count() != db.references.len() {
+        bail!(
+            "the index has {} references, the database {}",
+            index.reference_count(),
+            db.references.len()
+        );
+    }
+    Ok(index)
 }
 
 impl SiteData {
     /// The allele and depth tables beside the output or the reused mapping, for the genomes
-    /// of `species`, and the index's cache. `None`, with a warning, when one is missing.
-    pub(super) fn load(cfg: &ProfilerConfig, species: &HashSet<u32>) -> Option<Self> {
-        match Self::read(cfg, species) {
+    /// of `species`, and the index's cache (`opened` when the run has opened it already).
+    /// `None`, with a warning, when one is missing.
+    pub(super) fn load(
+        cfg: &ProfilerConfig,
+        species: &HashSet<u32>,
+        opened: Option<&Arc<LoadedIndex>>,
+    ) -> Option<Self> {
+        match Self::read(cfg, species, opened) {
             Ok(data) => data,
             Err(error) => {
                 log::warn!(
@@ -131,7 +154,11 @@ impl SiteData {
         }
     }
 
-    fn read(cfg: &ProfilerConfig, species: &HashSet<u32>) -> Result<Option<Self>> {
+    fn read(
+        cfg: &ProfilerConfig,
+        species: &HashSet<u32>,
+        opened: Option<&Arc<LoadedIndex>>,
+    ) -> Result<Option<Self>> {
         let mut prefixes = vec![cfg.outprefix.clone()];
         if let Some(prefix) = cfg
             .mapper_mappings
@@ -154,19 +181,10 @@ impl SiteData {
         let Some(db) = cfg.db_metadata.as_deref() else {
             bail!("no database metadata");
         };
-        let index_path = db.metam_index.to_string_lossy().to_string();
-        let cache = format!("{index_path}.metamcache");
-        if let Some(problem) = index_cache_problem(&index_path, &cache) {
-            bail!("the index cache {cache} cannot be used ({problem})");
-        }
-        let index = read_index_with_cache(&index_path, Some(&cache))?;
-        if index.reference_count() != db.references.len() {
-            bail!(
-                "the index has {} references, the database {}",
-                index.reference_count(),
-                db.references.len()
-            );
-        }
+        let index = match opened {
+            Some(index) => Arc::clone(index),
+            None => Arc::new(open_index(db)?),
+        };
         let mut references: HashMap<Arc<str>, Vec<u32>> = HashMap::new();
         for (id, reference) in db.references.iter().enumerate() {
             references

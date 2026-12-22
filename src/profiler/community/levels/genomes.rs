@@ -169,6 +169,7 @@ impl GenomeLevel {
             min_marker_genes: 0,
             // Only the species tests keep a species at low abundance.
             low_abundance: false,
+            gc: None,
         }
     }
 }

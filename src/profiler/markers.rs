@@ -511,6 +511,7 @@ fn marker_coverage(
     Some(EvidenceCoverage {
         count,
         depth,
+        read_depth: depth,
         breadth,
         expected_breadth,
         fixed_chunk: gene_fraction,
@@ -529,6 +530,7 @@ fn marker_coverage(
         chunk_pvalue: Some(chunk_pvalue),
         marker_genes_hit: Some(genes_hit),
         window_spread: None,
+        gc_curve: false,
     })
 }
 

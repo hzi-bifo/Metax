@@ -649,6 +649,24 @@ if ! gzip -cd "$WORK/frac.mapping.tsv.gz" | awk -F '\t' '
   exit 1
 fi
 
+# --pcr-amplified is refused before mapping on short reads and on a fractional database, and runs on long reads.
+if run_metax profile --db "$WORK/db_one" --dmp-dir "$WORK/tax" -i "$WORK/se.fq" -o "$WORK/pcr_short" --pcr-amplified \
+  >"$WORK/pcr_short.err" 2>&1 || ! grep -q "is for long reads" "$WORK/pcr_short.err"; then
+  echo "--pcr-amplified was not refused on short reads" >&2
+  exit 1
+fi
+if run_metax profile --db "$WORK/db_frac" --dmp-dir "$WORK/tax" -i "$WORK/long.fq" --sequencer Nanopore \
+  -o "$WORK/pcr_frac" --save-mapping --pcr-amplified >"$WORK/pcr_frac.err" 2>&1 \
+  || ! grep -q "not a fractional one" "$WORK/pcr_frac.err"; then
+  echo "--pcr-amplified was not refused on a fractional database" >&2
+  exit 1
+fi
+assert_not_exists "$WORK/pcr_frac.mapping.tsv.gz"
+run_metax profile --db "$WORK/db_one" --dmp-dir "$WORK/tax" -i "$WORK/long.fq" --sequencer Nanopore \
+  -o "$WORK/pcr_long" -t 2 --min-identity 0.90 --mapped-len 100 --min-mapped-fraction 0.30 --pcr-amplified
+assert_exists "$WORK/pcr_long.profile.txt"
+head -1 "$WORK/pcr_long.profile.txt" | grep -q "pcr_amplified=true"
+
 run_metax profile \
   --reuse-mapping "$WORK/frac.mapping.tsv.gz" \
   --db "$WORK/db_frac" \

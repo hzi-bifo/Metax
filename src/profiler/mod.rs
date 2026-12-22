@@ -619,6 +619,10 @@ pub struct ProfilerConfig {
     /// Minimum observed/expected chunk breadth ratio.
     pub min_coebr: Option<f64>,
 
+    /// The library was amplified by PCR: a genome that fails the evenness
+    /// test is measured again under the sample's coverage-to-GC curve.
+    pub pcr_amplified: bool,
+
     /// Minimum number of distinct marker genes with assigned reads for a
     /// species represented by marker genes.
     pub min_marker_genes: usize,
@@ -813,6 +817,7 @@ impl ProfilerConfig {
             min_reads: None,
             min_oebr: None,
             min_coebr: None,
+            pcr_amplified: false,
             min_marker_genes: 3,
             relative_identity_gap: None,
             above_species: false,
@@ -895,6 +900,7 @@ pub(crate) fn log_resolved_profiler_parameters(
          \tmin_reads                    {}\n\
          \tmin_oebr                     {}\n\
          \tmin_coebr                    {}\n\
+         \tpcr_amplified                {}\n\
          \tmin_marker_genes             {}\n\
          \trelative_identity_gap        {}\n\
          \tabove_species                {}\n\
@@ -930,6 +936,7 @@ pub(crate) fn log_resolved_profiler_parameters(
         display_option(cfg.min_reads),
         display_option(cfg.min_oebr),
         display_option(cfg.min_coebr),
+        cfg.pcr_amplified,
         cfg.min_marker_genes,
         display_guard(cfg.relative_identity_gap),
         cfg.above_species,

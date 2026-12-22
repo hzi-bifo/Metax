@@ -110,6 +110,8 @@ pub struct AppConfig {
     pub min_reads: Option<usize>,
     pub min_oebr: Option<f64>,
     pub min_coebr: Option<f64>,
+    /// `--pcr-amplified`: evenness under the sample's GC curve.
+    pub pcr_amplified: bool,
     pub min_marker_genes: usize,
     pub relative_identity_gap: Option<f64>,
     /// `--no-relative-identity-gap`: no default gap either.
@@ -281,6 +283,11 @@ impl MetaxApp {
         }
         if labelled && self.config.host.is_some() {
             bail!("--host needs a database of NCBI taxids; this one names its taxa by labels (built with --no-taxdmp)");
+        }
+        if let (true, Some(database)) = (self.config.pcr_amplified, database.as_deref()) {
+            if crate::db::is_fractional(database)? {
+                bail!("--pcr-amplified needs a database of whole genomes, not a fractional one");
+            }
         }
         let taxonomy_source = (!labelled && !self.config.no_taxdmp)
             .then(|| Taxonomy::prepare_dmp(self.config.dmp_dir.as_deref(), database.as_deref()))
@@ -669,6 +676,7 @@ impl MetaxApp {
             (self.config.by_aligned, "--by-mapped"),
             (!self.config.above_species, "--strict-coverage"),
             (self.config.estimate_unclassified, "--estimate-unclassified"),
+            (self.config.pcr_amplified, "--pcr-amplified"),
             (self.config.lenient_mapping_input, "--lenient-mapping-input"),
             (self.config.keep_mapping_output, "--save-mapping"),
             (self.config.stream_mappings, "--stream-mappings"),
@@ -1022,6 +1030,7 @@ impl MetaxApp {
             min_reads: self.config.min_reads,
             min_oebr: self.config.min_oebr,
             min_coebr: self.config.min_coebr,
+            pcr_amplified: self.config.pcr_amplified,
             min_marker_genes: self.config.min_marker_genes,
             relative_identity_gap,
             above_species: self.config.above_species,
@@ -1214,6 +1223,7 @@ mod tests {
             min_reads: None,
             min_oebr: None,
             min_coebr: None,
+            pcr_amplified: false,
             min_marker_genes: 3,
             relative_identity_gap: None,
             no_relative_identity_gap: false,

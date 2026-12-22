@@ -18,7 +18,9 @@
 //!    fragments for the amount test, the unit winning nearly all of them
 //!    ([`LOW_ABUNDANCE_WON_SHARE`]) and their chunks passing a stricter evenness bound
 //!    ([`LOW_ABUNDANCE_MIN_COEBR`]); not on a fractional database or a genome
-//!    measured by its marker genes.
+//!    measured by its marker genes. With `--pcr-amplified`, a genome too
+//!    uneven to pass is measured again against the coverage that the sample's
+//!    GC curve expects, here and in the second look ([`gc_curve`]).
 //! 3. **Looks.** Removed units are judged again, strongest first, against the
 //!    units kept so far, so that a removed sister no longer splits the
 //!    fragments it ties on ([`second_look`]); named units are judged before
@@ -75,10 +77,11 @@ use std::fs::File;
 use std::io::Write;
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{anyhow, bail, Context, Result};
 use csv::WriterBuilder;
 use rayon::prelude::*;
 
+use self::gc_curve::{FitGenome, GcAllowance, GenomeSequences};
 use super::MappingData;
 use crate::profiler::evidence::{
     calculate_coverage, merge_spans, CandidatePlacement, CandidateScratch, EvidenceCoverage,
@@ -97,6 +100,7 @@ use crate::taxonomy::Taxonomy;
 
 mod classify;
 mod consensus;
+mod gc_curve;
 mod genomes;
 mod higher;
 mod host;
@@ -303,6 +307,11 @@ fn profile_levels(profiler: &Profiler, data: MappingData) -> Result<()> {
     if rates.identity != rates.penalty {
         log::info!(target: "PROFILER", "Error rate for the identity baseline {:.5}.", rates.identity);
     }
+    let sequences = if cfg.pcr_amplified {
+        Some(Arc::new(genome_sequences(cfg, &data)?))
+    } else {
+        None
+    };
     let run = Run {
         cfg,
         data: &data,
@@ -313,6 +322,7 @@ fn profile_levels(profiler: &Profiler, data: MappingData) -> Result<()> {
         fragments: &fragments,
         labels: &labels,
         keep_shares: classify_path.is_some(),
+        sequences,
     };
 
     let mut species = run.judge_species();
@@ -339,7 +349,8 @@ fn profile_levels(profiler: &Profiler, data: MappingData) -> Result<()> {
             .flatten()
             .map(|s| s.0)
             .collect::<HashSet<u32>>();
-        bases = sites::SiteData::load(cfg, &species).map(Arc::new);
+        let opened = run.sequences.as_deref().map(GenomeSequences::index);
+        bases = sites::SiteData::load(cfg, &species, opened).map(Arc::new);
         genome_level.sites = bases.clone();
     }
     let genome_result = genomes::resolve(&data, &fragments, &species_of, &labels, &genome_level);
@@ -470,6 +481,27 @@ fn profile_levels(profiler: &Profiler, data: MappingData) -> Result<()> {
 /// What every step of a run reads: its settings and evidence gates, its
 /// mappings and fragments, the names and lineages of taxa, and the units
 /// labelled above species.
+/// The genomes' sequences in the index, for `--pcr-amplified`; an error on a
+/// fractional database, whose evenness tests do not measure whole genomes (a
+/// run refuses one before mapping when the database's header names it), and
+/// when the index cannot be read.
+fn genome_sequences(cfg: &ProfilerConfig, data: &MappingData) -> Result<GenomeSequences> {
+    if data.fractional {
+        bail!("--pcr-amplified needs a database of whole genomes, not a fractional one");
+    }
+    let db = cfg
+        .db_metadata
+        .as_deref()
+        .ok_or_else(|| anyhow!("--pcr-amplified needs the database's metadata"))?;
+    let index = sites::open_index(db)
+        .context("--pcr-amplified reads the genomes' GC from the database's index")?;
+    Ok(GenomeSequences::new(
+        Arc::new(index),
+        db,
+        &data.assembly_names,
+    ))
+}
+
 struct Run<'a> {
     cfg: &'a ProfilerConfig,
     data: &'a MappingData,
@@ -482,6 +514,9 @@ struct Run<'a> {
     /// Keep how each level shares the fragments, for the per-read
     /// classifications.
     keep_shares: bool,
+    /// With `--pcr-amplified`, the genomes' sequences, for the sample's GC
+    /// curve ([`gc_curve`]).
+    sequences: Option<Arc<GenomeSequences>>,
 }
 
 /// The species level after its looks: the measured genomes, the fragment
@@ -603,6 +638,147 @@ struct SpeciesRows {
 }
 
 impl Run<'_> {
+    /// The fragments with an alignment to each of `species`, in fragment
+    /// order.
+    fn aligned_to(&self, species: &HashSet<u32>) -> HashMap<u32, Vec<usize>> {
+        let pairs = self
+            .fragments
+            .par_iter()
+            .enumerate()
+            .flat_map_iter(|(index, fragment)| {
+                let mut found: Vec<u32> = Vec::new();
+                for row in &self.data.read_alignments[fragment.read].alignments {
+                    if species.contains(&row.profile_taxid) && !found.contains(&row.profile_taxid) {
+                        found.push(row.profile_taxid);
+                    }
+                }
+                found.into_iter().map(move |taxid| (taxid, index))
+            })
+            .collect::<Vec<_>>();
+        let mut aligned: HashMap<u32, Vec<usize>> = HashMap::new();
+        for (taxid, index) in pairs {
+            aligned.entry(taxid).or_default().push(index);
+        }
+        aligned
+    }
+
+    /// With `--pcr-amplified`, the sample's GC curve ([`gc_curve`]) fitted
+    /// after the first judgment: `tests` under the curve, and the genomes the
+    /// first judgment did not keep judged again under it. The curve learns
+    /// from each species' genome of the most fragments (the genome the
+    /// decisions table shows first for a removed species) that holds at least
+    /// [`gc_curve::FIT_FRAGMENTS`] fragments and passes the amount test, of a
+    /// species that wins enough of its fragments, evenly covered or not. Its
+    /// bins count every fragment aligned to the species, at its placement on
+    /// the genome, whichever species it goes to: the curve describes how the
+    /// library covers sequence of each GC content, and the fragments the EM
+    /// resolves to a species thin out where relatives share its sequence.
+    fn with_gc_curve(
+        &self,
+        tests: CoverageTests,
+        sequences: &Arc<GenomeSequences>,
+        genomes: &mut HashMap<u32, GenomeEvidence>,
+        counts: &FragmentCounts,
+    ) -> CoverageTests {
+        let count = |map: &HashMap<u32, u64>, taxid: u32| map.get(&taxid).copied().unwrap_or(0);
+        let mut most: HashMap<u32, u32> = HashMap::new();
+        for (&id, genome) in genomes.iter() {
+            if genome.coverage.is_none() || tests.model_of(id) != higher::Model::Genome {
+                continue;
+            }
+            most.entry(genome.taxid)
+                .and_modify(|best| {
+                    let other = genomes[best].assembly.count;
+                    let more = genome
+                        .assembly
+                        .count
+                        .cmp(&other)
+                        .then_with(|| self.names.genome(*best).cmp(self.names.genome(id)));
+                    if more == std::cmp::Ordering::Greater {
+                        *best = id;
+                    }
+                })
+                .or_insert(id);
+        }
+        let mut fit_ids = most
+            .into_iter()
+            .filter(|&(taxid, id)| {
+                let genome = &genomes[&id];
+                genome.assembly.count >= gc_curve::FIT_FRAGMENTS
+                    && genome.coverage.as_ref().is_some_and(|c| tests.amount_ok(c))
+                    && wins_enough(count(&counts.won, taxid), count(&counts.candidates, taxid))
+            })
+            .map(|(_, id)| id)
+            .collect::<Vec<_>>();
+        fit_ids.sort_unstable();
+        let fit_species: HashSet<u32> = fit_ids.iter().map(|id| genomes[id].taxid).collect();
+        let aligned = self.aligned_to(&fit_species);
+        let (data, policy, fragments) = (self.data, self.policy, self.fragments);
+        let fit_genomes = fit_ids
+            .par_iter()
+            .map(|&id| {
+                let (taxid, genome_size) = (genomes[&id].taxid, genomes[&id].assembly.asm_len);
+                let listed = evidence_of(data, policy, fragments, taxid, &aligned[&taxid]);
+                FitGenome {
+                    gc: sequences.gc_by_bin(id, genome_size).to_vec(),
+                    fragments: sequences.fragments_by_bin(&listed[&id].assembly, genome_size),
+                }
+            })
+            .collect::<Vec<_>>();
+        let Some(fit) = gc_curve::fit(&fit_genomes) else {
+            log::info!(
+                target: "PROFILER",
+                "--pcr-amplified: no GC curve could be fitted on {} genomes of at least {} \
+                 fragments; the evenness tests expect evenly placed reads.",
+                fit_genomes.len(),
+                gc_curve::FIT_FRAGMENTS
+            );
+            return tests;
+        };
+        let (low, high) = fit.curve.range();
+        let rates = fit.curve.relative_rates(&gc_curve::REPORTED_GC);
+        log::info!(
+            target: "PROFILER",
+            "--pcr-amplified: GC curve of {} genomes, GC {low:.1}-{high:.1} %, after {} fits \
+             ({:.1} % of the bins left out as gaps); relative rate {}.",
+            fit_genomes.len(),
+            fit.rounds,
+            100.0 * fit.left_out,
+            gc_curve::REPORTED_GC
+                .iter()
+                .zip(&rates)
+                .map(|(gc, rate)| format!("{rate:.3} at {gc:.0} % GC"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let tests = CoverageTests {
+            gc: Some(Arc::new(GcAllowance::new(fit.curve, Arc::clone(sequences)))),
+            ..tests
+        };
+        let before = kept_species(genomes);
+        genomes.par_iter_mut().for_each(|(&id, genome)| {
+            let won = count(&counts.won, genome.taxid);
+            let candidates = count(&counts.candidates, genome.taxid);
+            tests.judge_again_under_gc_curve(id, genome, won, candidates);
+        });
+        let mut kept = kept_species(genomes)
+            .difference(&before)
+            .copied()
+            .collect::<Vec<_>>();
+        kept.sort_unstable();
+        log::info!(
+            target: "PROFILER",
+            "--pcr-amplified: the GC curve keeps {} species in the first judgment{}{}.",
+            kept.len(),
+            if kept.is_empty() { "" } else { ": " },
+            kept.iter()
+                .map(|&taxid| format!("{} ({})", self.names.taxon(taxid), self.names.key(taxid)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        tests
+    }
+
     /// The species level: the first EM over every candidate species, the
     /// first judgment of each measured genome, then the looks
     /// ([module documentation](self)), and each kept species' best-fit genome.
@@ -652,12 +828,17 @@ impl Run<'_> {
             markers: data.marker_model.clone(),
             min_marker_genes: cfg.min_marker_genes,
             low_abundance: !data.fractional,
+            gc: None,
         };
         genomes.par_iter_mut().for_each(|(&id, genome)| {
             let won = counts.won.get(&genome.taxid).copied().unwrap_or(0);
             let candidates = counts.candidates.get(&genome.taxid).copied().unwrap_or(0);
             tests.judge_first(id, genome, won, candidates);
         });
+        let tests = match &self.sequences {
+            Some(sequences) => self.with_gc_curve(tests, sequences, &mut genomes, &counts),
+            None => tests,
+        };
         let labels = self.labels;
         let ancestors = |taxid: u32| self.names.lineages.ancestors(taxid);
         let taken = second_look(
@@ -1962,6 +2143,8 @@ struct CoverageTests {
     markers: Option<Arc<MarkerModel>>,
     min_marker_genes: usize,
     low_abundance: bool,
+    /// With `--pcr-amplified`, the sample's GC curve once fitted.
+    gc: Option<Arc<GcAllowance>>,
 }
 
 impl CoverageTests {
@@ -1985,11 +2168,94 @@ impl CoverageTests {
     }
 
     /// Measure genome `assembly_id` and decide whether it keeps its species,
-    /// which won `won` of the `candidates` fragments listing it.
+    /// which won `won` of the `candidates` fragments listing it; under the
+    /// sample's GC curve when only the curve can change the outcome
+    /// ([`Self::under_gc_curve`]).
     fn judge(&self, assembly_id: u32, genome: &mut GenomeEvidence, won: u64, candidates: u64) {
-        let coverage = self.measure(assembly_id, &mut genome.assembly);
-        genome.kept = self.covers(&coverage) && wins_enough(won, candidates);
+        let measured = self.measure(assembly_id, &mut genome.assembly);
+        let wins = wins_enough(won, candidates);
+        let coverage = wins
+            .then(|| self.under_gc_curve(assembly_id, &genome.assembly, &measured))
+            .flatten()
+            .unwrap_or(measured);
+        genome.kept = self.covers(&coverage) && wins;
         genome.coverage = Some(coverage);
+    }
+
+    /// The first judgment again under the GC curve for a genome it did not
+    /// keep, on the coverage it measured ([`Self::under_gc_curve`]).
+    fn judge_again_under_gc_curve(
+        &self,
+        assembly_id: u32,
+        genome: &mut GenomeEvidence,
+        won: u64,
+        candidates: u64,
+    ) {
+        if genome.kept || !wins_enough(won, candidates) {
+            return;
+        }
+        let Some(coverage) = genome
+            .coverage
+            .as_ref()
+            .and_then(|measured| self.under_gc_curve(assembly_id, &genome.assembly, measured))
+        else {
+            return;
+        };
+        genome.kept = self.covers(&coverage);
+        genome.coverage = Some(coverage);
+    }
+
+    /// Coverage of genome `assembly_id` against the expectations of the
+    /// sample's GC curve, when the curve can change its judgment alone: a
+    /// genome measured over its sequence, with at least
+    /// [`gc_curve::MIN_FRAGMENTS`] fragments, that passes the other coverage
+    /// tests and falls below a lower evenness bound, not above an upper one,
+    /// and whose own fragments follow the curve ([`GcAllowance::follows`]),
+    /// where the curve lowers the expectation of each failed ratio enough
+    /// ([`gc_curve::lowers_enough`]). The curve lowers both expectations, so a
+    /// genome that passes without it is not measured again.
+    fn under_gc_curve(
+        &self,
+        assembly_id: u32,
+        assembly: &PresenceAssembly,
+        measured: &EvidenceCoverage,
+    ) -> Option<EvidenceCoverage> {
+        let gc = self.gc.as_deref()?;
+        let below_only = [measured.oebr, measured.coebr]
+            .iter()
+            .all(|ratio| ratio.is_finite() && *ratio <= MAX_BREADTH_RATIO);
+        let measure_again = self.model_of(assembly_id) == higher::Model::Genome
+            && measured.count >= gc_curve::MIN_FRAGMENTS
+            && self.amount_ok(measured)
+            && !self.evenness_ok(measured)
+            && below_only;
+        if !measure_again || !gc.follows(assembly_id, assembly) {
+            return None;
+        }
+        let (breadth, chunks) = gc.expected(
+            assembly_id,
+            assembly.asm_len,
+            measured.count,
+            measured.read_depth,
+        );
+        let corrected = |ratio: f64, bound: f64, even: f64, expected: f64| {
+            within(ratio, bound) || gc_curve::lowers_enough(even, expected)
+        };
+        let enough = corrected(
+            measured.oebr,
+            self.ratio_bounds.0,
+            measured.expected_breadth,
+            breadth,
+        ) && corrected(
+            measured.coebr,
+            self.ratio_bounds.1,
+            measured.expected_flex_chunk,
+            chunks,
+        );
+        enough.then(|| EvidenceCoverage {
+            gc_curve: true,
+            ..measured.with_expectations(breadth, chunks, self.multiple_tests)
+        })
     }
 
     /// [`Self::judge`] in the first judgment, where a genome also keeps its
@@ -3993,6 +4259,7 @@ mod tests {
             markers: None,
             min_marker_genes: 3,
             low_abundance: false,
+            gc: None,
         };
         let genome = |taxid, intervals: Vec<PresenceInterval>| GenomeEvidence {
             taxid,
@@ -4096,6 +4363,7 @@ mod tests {
             markers: None,
             min_marker_genes: 3,
             low_abundance: false,
+            gc: None,
         };
         let measured = |fixed_chunk| EvidenceCoverage {
             fixed_chunk,
@@ -4279,6 +4547,7 @@ mod tests {
             markers: None,
             min_marker_genes: 0,
             low_abundance: false,
+            gc: None,
         };
         let genome = |taxid, intervals: Vec<PresenceInterval>| GenomeEvidence {
             taxid,
@@ -4518,6 +4787,7 @@ mod tests {
             markers: Some(Arc::new(model)),
             min_marker_genes: 3,
             low_abundance: false,
+            gc: None,
         };
         let assembly = |genes: &[u32]| {
             let mut assembly = PresenceAssembly {
@@ -4758,6 +5028,7 @@ mod tests {
             markers: None,
             min_marker_genes: 0,
             low_abundance,
+            gc: None,
         }
     }
 

@@ -956,6 +956,18 @@ fn load_db_tsv(path: &Path) -> Result<DatabaseMetadata> {
 /// Whether the database at `path` (its folder or metadata file) names its
 /// taxa by labels; only the header lines of its metadata are read.
 pub fn names_taxa_by_labels(path: &Path) -> Result<bool> {
+    header_holds(path, TAXONOMY_LABELS)
+}
+
+/// Whether the database at `path` (its folder or metadata file) says in its
+/// header that it is fractional; only the header lines of its metadata are
+/// read.
+pub fn is_fractional(path: &Path) -> Result<bool> {
+    header_holds(path, "#fractional\ttrue")
+}
+
+/// Whether `wanted` is one of the header lines of the database at `path`.
+fn header_holds(path: &Path, wanted: &str) -> Result<bool> {
     let path = resolve_db_path(path)?;
     let mut reader = open_metadata_reader(&path)?;
     let mut line = String::new();
@@ -969,7 +981,7 @@ pub fn names_taxa_by_labels(path: &Path) -> Result<bool> {
         {
             return Ok(false);
         }
-        if line.trim_end_matches(['\n', '\r']) == TAXONOMY_LABELS {
+        if line.trim_end_matches(['\n', '\r']) == wanted {
             return Ok(true);
         }
     }
@@ -3239,6 +3251,7 @@ mod tests {
         assert!(!output.join(DATABASE_TAXDMP_ARCHIVE).exists());
         assert!(!output.join(TAXONOMY_RECORD_FILE).exists());
         assert!(names_taxa_by_labels(&output).unwrap());
+        assert!(!is_fractional(&output).unwrap());
         let loaded = DatabaseMetadata::load(&output).unwrap();
         // Fields are stored from the highest rank down, whatever their order.
         assert_eq!(

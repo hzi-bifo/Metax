@@ -652,6 +652,7 @@ Options before `--` configure the profiler. Rows without a default have none or 
 | `-n, --min-reads` | | Drop a taxon with fewer reads (§7.11). |
 | `--min-oebr` | §7.5 | Lower OEBR bound of a species. |
 | `--min-coebr` | §7.5 | Lower COEBR bound of a species. |
+| `--pcr-amplified` | off | The library was amplified by PCR: measure evenness against the sample's coverage-to-GC curve (§7.5). Long reads only (Nanopore, PacBio); not on a fractional database. |
 | `--min-marker-genes` | `3` | Marker genes a marker genome must hit (§7.5). |
 | `--relative-identity-gap` | §7.10 | Identity gap to a deeper species of the genus. |
 | `--no-relative-identity-gap` | off | Turn the relative identity gap off. |
@@ -798,6 +799,7 @@ The first line starts with `#metax_profile` and holds these fields:
 | `sequencer` | `Illumina`, `Nanopore` or `PacBio` |
 | `paired` | `true` or `false` |
 | `host` | the `--host` taxid, only with `--host` |
+| `pcr_amplified` | `true`, only with `--pcr-amplified` |
 | `input_reads` | the input reads, a read pair counting once, only with `--estimate-unclassified` |
 | `estimated_unclassified_percent` | the estimated share of the input reads that the profile does not explain, in percent, only with `--estimate-unclassified`; `NA` when it cannot be estimated (§7.12) |
 
@@ -847,7 +849,7 @@ Rows are sorted by the depth of their taxon, a species with its genome rows, whi
 
 ### 6.2 Decisions table
 
-`<prefix>.decisions.tsv` (`--save-decisions`, `-k`) has one row per taxon judged at each rank, kept or not. It opens with a `#metax_decisions` line with the fields of §6.1 from `version` to `host`, then the column names.
+`<prefix>.decisions.tsv` (`--save-decisions`, `-k`) has one row per taxon judged at each rank, kept or not. It opens with a `#metax_decisions` line with the fields of §6.1 from `version` to `pcr_amplified`, then the column names.
 
 Row kinds:
 
@@ -878,7 +880,7 @@ Columns, with `NA` where a value does not apply:
 | `em_share` | a strain's share of its species' reads in the genome EM |
 | `strain_identity_reads` | the reads a strain's genome explains at strain-level identity |
 | `window_spread` | share of the genome's windows that the reads of a genus or higher row reach; on a marker genome the windows cut its genes laid end to end, and the share is shown but not tested |
-| `genome_tests` | `passed`, each failed test with its value and bound, or why the row was not tested; a genus row names the kind of read first |
+| `genome_tests` | `passed`, each failed test with its value and bound, or why the row was not tested; a genus row names the kind of read first; `under the sample's GC curve` at the end when measured against that curve (`--pcr-amplified`, §7.5) |
 | `decision` | `kept` when the taxon has rows of its own in the profile, otherwise `removed` |
 | `reason` | the outcome in words; a genus or higher taxon gives its reads, their mean identity, genes hit on a marker genome, chunk ratio, window spread or block ratio against the bounds, the spill bound of kept units beneath it, and where the reads of a failed taxon went |
 | `reported_as` | rank of the profile rows holding the taxon's reads, or `none` |
@@ -1019,6 +1021,30 @@ A unit is kept when one of its genomes passes all of:
 
 `--min-oebr`, `--min-coebr` and `--min-marker-genes` set the bounds. A marker genome none of whose genes can hold a read of the sample's length is measured as one sequence, without the marker-gene test. The OEBR bound allows for amplified libraries, such as those made with PCR-based kits, which cover a genome unevenly base by base while their chunks stay evenly covered.
 
+**PCR-amplified libraries (`--pcr-amplified`).** PCR copies fragments of low and of high GC content less often than the others. A genome's coverage then follows the GC content along its sequence, and a species that is present can fail the evenness test. With this option, Metax learns from the sample how its coverage depends on GC content, and measures the evenness of such a genome against that. Set it only for libraries made with PCR amplification.
+
+*The curve.* After the first judgment, each species that passes the amount test and the won share teaches the curve with its genome of the most reads (ties: the smaller accession), evenly covered or not, when that genome holds at least `500` reads and passes the amount test. Each such genome is cut into the `K = max(1, ⌊√G / 2⌋)` bins of the chunk expectation, over its sequences in index order. Every read aligned to the species counts, at its placement on the genome, in the bin of its midpoint, whichever species the read goes to; a bin's GC content is that of its A, C, G and T bases in the index. The reads per bin follow a Poisson model with a level per genome and one curve of GC content shared by all genomes: a natural cubic spline with four degrees of freedom, knots at the 5, 27.5, 50, 72.5 and 95 % quantiles of the bins' GC content, GC content held within their 1st to 99th percentile, fitted by maximum likelihood. Runs of at least `3` bins without a read where the fit expects at least `9` reads are parts of the genome that the sample's strain lacks: they are left out and the curve is fitted again, until the bins left out no longer change (at most `10` fits).
+
+*The expectations.* Under the curve, bin `k` takes the share `q_k` of a genome's reads in proportion to the curve at its GC content, and
+
+```text
+expected_breadth    = mean over bins of 1 − (1 − min(1, mean_span_fraction · K · q_k))^n
+expected_flex_chunk = mean over bins of 1 − (1 − q_k)^n
+```
+
+which are those of §7.4 when `q_k = 1/K`.
+
+*Which genomes are measured again.* In the first judgment and in the second look, a genome is measured against these expectations when all of these hold; the bounds and every other test stay the same:
+
+- it holds at least `50` reads, is measured over its sequence, passes the amount test, and its unit wins its share;
+- it falls below a lower evenness bound and above no upper one;
+- its own reads follow the curve: over its bins, the quasi-Poisson regression of its reads on the logarithm of the curve's rate at the bin's GC content, `log E[y_k] = a + b log f_k`, has a slope `b` above 0 at a one-sided p of at most `0.01` (`b` at least `2.326` standard errors, the variance scaled by the Pearson chi-square over `K − 2`). Reads that a relative shares, and parts of the genome that the sample's strain lacks, also leave a genome uneven, but not in step with the GC content of its bins;
+- the curve lowers the expectation of each ratio below its bound by at least `1 %` of its value for even coverage: a smaller correction is within the error of the fitted curve.
+
+The curve lowers both expectations, so it never makes a genome fail, and a genome that passes without it is not measured again. A unit it keeps takes part in all later steps like any other: for example, a virus whose reads a newly kept bacterium explains is removed (§7.7). The decisions table and the profile show the curve's expectations for such a genome, its `genome_tests` end in `under the sample's GC curve`, and the log reports the curve and the species it kept. When no curve can be fitted, nothing changes and the log says so.
+
+*Limits.* The option cannot bring back a species with too few reads left for the amount test. A species that is absent can be kept when its reads come from a close relative whose coverage follows the curve. The option is for long reads (Nanopore, PacBio) and refused on short reads: there more sister species fall just below the evenness bounds on the reads that relatives share, and the curve would let some of them through. It is also refused on a fractional database. It reads the genomes' sequences from the index cache, which the first mapping run against the database creates.
+
 **Low abundance.** In this first judgment, a genome that passes every test but the amount test still keeps its unit when the unit wins at least `0.9` of the reads whose read group in the first EM lists it and the genome holds at least `5` reads, a depth of at least `0.001` and a COEBR of at least `0.85` (every read type). A species at low abundance has too few reads for the cutoff but wins nearly all of them, while reads that a relative in the database explains as well are shared with it. The two floors keep a few stray reads from naming a species, also on a large genome; the stricter COEBR bound catches the reads a relative's genome takes from an absent species, which fall where the two genomes share sequence. A unit judged again (§7.7) is not kept this way, as it counts the reads it takes as won. The rule is off on a fractional database and for a genome measured by its marker genes. The decisions table reports such a species as `kept at low abundance`.
 
 A kept species is reported on its best-fit genome (§7.9). Its coverage columns describe that genome.
@@ -1154,6 +1180,11 @@ The estimate is taken over the rows of the profile, after every filter; a specie
 | fewest reads of a genome that keeps its unit at low abundance | `5` |
 | lowest depth of a genome that keeps its unit at low abundance | `0.001` |
 | lowest COEBR of a genome that keeps its unit at low abundance | `0.85` |
+| fewest reads of a genome that teaches the GC curve (`--pcr-amplified`) | `500` |
+| fewest reads of a genome measured against the GC curve | `50` |
+| one-sided p at most for a genome's reads to follow the GC curve | `0.01` |
+| smallest lowering of a failed ratio's expectation by the GC curve | `1 %` |
+| shortest gap of the GC curve, in bins / its fewest expected reads | `3` / `9` |
 | upper bound of OEBR and COEBR | `1.5` |
 | lower OEBR bound of a species | `0.6` |
 | lower COEBR bound, short reads | `0.75` |

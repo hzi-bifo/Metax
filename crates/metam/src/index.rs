@@ -1938,6 +1938,17 @@ where
     read_index(path).map(LoadedIndex::Owned)
 }
 
+/// The reference sequences of the index at `path` from its memory-mapped cache `cache_path`,
+/// without preparing the seed lookups of mapping. An error when the cache is missing or cannot be
+/// used; it is not built.
+pub fn read_index_sequences(path: &str, cache_path: &str) -> Result<LoadedIndex> {
+    if !Path::new(cache_path).exists() {
+        bail!("there is none yet");
+    }
+    let source = index_source_fingerprint(path)?;
+    MappedIndex::open_sequences(cache_path, source).map(LoadedIndex::Mapped)
+}
+
 /// Why the memory-mapped cache of the index at `path` cannot be used as it is (`None`: it can):
 /// the cache is built again then.
 pub fn index_cache_problem(path: &str, cache_path: &str) -> Option<String> {
@@ -3010,7 +3021,19 @@ fn write_aligned_u64_slice<W: Write>(writer: &mut W, pos: &mut u64, values: &[u6
 }
 
 impl MappedIndex {
+    /// The cache at `path` made for the index `source`, ready for mapping: its seed lookup
+    /// tables are prefetched and the whole cache is read ahead in the background.
     fn open(path: &str, source: IndexSourceFingerprint) -> Result<Self> {
+        let index = Self::open_sequences(path, source)?;
+        index.prefetch_seed_lookup_metadata();
+        #[cfg(unix)]
+        index.read_ahead_in_background(path);
+        Ok(index)
+    }
+
+    /// The cache at `path` made for the index `source`, checked, for reading its reference
+    /// sequences: nothing is prefetched or read ahead.
+    fn open_sequences(path: &str, source: IndexSourceFingerprint) -> Result<Self> {
         if !cfg!(target_endian = "little") {
             bail!("memory-mapped index cache requires a little-endian target");
         }
@@ -3233,9 +3256,6 @@ impl MappedIndex {
             },
         };
         index.validate()?;
-        index.prefetch_seed_lookup_metadata();
-        #[cfg(unix)]
-        index.read_ahead_in_background(path);
         Ok(index)
     }
 
@@ -5995,6 +6015,42 @@ mod tests {
             u32::from_le_bytes(rebuilt_cache[8..12].try_into().unwrap()),
             INDEX_CACHE_VERSION
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sequences_are_read_from_a_good_cache_only() {
+        let mut seed_table = SeedTable::new(32);
+        seed_table
+            .push_occurrence_group(0x1234_5678, &[SeedOccurrence { ref_id: 0, pos: 10 }])
+            .unwrap();
+        seed_table.rebuild_lookup_index();
+        let index = with_test_references(test_index(seed_table, SeedMode::Minimizer), 3);
+        let dir = tempfile::TempDir::new().unwrap();
+        let index_path = dir.path().join("index.mxi");
+        let cache_path = dir.path().join("index.mxi.metamcache");
+        let (index_path, cache_path) = (index_path.to_str().unwrap(), cache_path.to_str().unwrap());
+        write_index(&index, index_path).unwrap();
+        // No cache: an error, and none is built.
+        assert!(read_index_sequences(index_path, cache_path).is_err());
+        assert!(!Path::new(cache_path).exists());
+        // A good cache: every base as in the index.
+        read_index_with_cache(index_path, Some(cache_path)).unwrap();
+        let mapped = read_index_sequences(index_path, cache_path).unwrap();
+        assert!(mapped.is_memory_mapped());
+        let owned = LoadedIndex::Owned(index);
+        assert_eq!(mapped.reference_count(), owned.reference_count());
+        for id in 0..owned.reference_count() as u32 {
+            let (a, b) = (mapped.reference(id), owned.reference(id));
+            assert_eq!(a.len(), b.len());
+            assert!((0..a.len()).all(|p| a.code_at(p) == b.code_at(p)));
+        }
+        // A cache of another version: an error, and the cache is left as it is.
+        let mut old = std::fs::read(cache_path).unwrap();
+        old[8..12].copy_from_slice(&(INDEX_CACHE_VERSION - 1).to_le_bytes());
+        std::fs::write(cache_path, &old).unwrap();
+        assert!(read_index_sequences(index_path, cache_path).is_err());
+        assert_eq!(std::fs::read(cache_path).unwrap(), old);
     }
 
     #[test]

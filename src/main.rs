@@ -440,6 +440,14 @@ struct ProfileArgs {
     min_coebr: Option<f64>,
 
     #[arg(
+        long = "pcr-amplified",
+        action = ArgAction::SetTrue,
+        help_heading = "Coverage evidence and filters",
+        help = "The library was amplified by PCR; long reads only (Nanopore, PacBio). PCR copies fragments of low and of high GC content less often, so a genome's coverage follows the GC content along its sequence and can fail the evenness test. The sample's coverage-to-GC curve is learned from its genomes with many reads (at least 500, passing the amount test, of species that win their share of reads); a genome with at least 50 reads that passes the other tests but falls below a lower evenness bound, and whose own reads follow the curve, is then measured against the coverage the curve expects, when the curve lowers that expectation by at least 1 %. A genome that passes without the curve is not measured again. Reads the genomes' sequences from the index cache; not on a fractional database."
+    )]
+    pcr_amplified: bool,
+
+    #[arg(
         long = "min-marker-genes",
         value_name = "N",
         default_value_t = 3,
@@ -1119,6 +1127,13 @@ impl TryFrom<ProfileArgs> for AppConfig {
         } else {
             args.sequencer.unwrap_or(Sequencer::Illumina)
         };
+        // On short reads, more sisters fall just below the evenness bounds,
+        // and a thinned relative's reads follow the curve on its sister too.
+        if args.pcr_amplified && !sequencer.is_long_read() {
+            bail!(
+                "--pcr-amplified is for long reads (Nanopore, PacBio); these reads are {sequencer}"
+            );
+        }
         let recorded_mode = reuse_metadata
             .as_ref()
             .map(|metadata| parse_profile_mode_name(&metadata.mapper_mode))
@@ -1170,6 +1185,7 @@ impl TryFrom<ProfileArgs> for AppConfig {
             min_reads: args.min_reads,
             min_oebr: args.min_oebr,
             min_coebr: args.min_coebr,
+            pcr_amplified: args.pcr_amplified,
             min_marker_genes: args.min_marker_genes,
             relative_identity_gap: args.relative_identity_gap,
             no_relative_identity_gap: args.no_relative_identity_gap,
@@ -1552,6 +1568,27 @@ mod tests {
         assert!(error(&["--host", "human", "--pathogen-table", "t.tsv"]).contains("NCBI taxid"));
         assert!(config(&["--host", "9606", "--pathogen-table", "t.tsv"]).is_ok());
         assert!(config(&[]).is_ok());
+    }
+
+    #[test]
+    fn pcr_amplified_is_for_long_reads_only() {
+        let config = |extra: &[&str]| {
+            let argv = ["metax", "profile", "-d", "db", "-o", "out", "-i", "r1.fq"];
+            let cli = Cli::try_parse_from(argv.iter().chain(extra)).unwrap();
+            let Commands::Profile(args) = cli.command else {
+                panic!("expected profile command");
+            };
+            AppConfig::try_from(args)
+        };
+        let error = config(&["--pcr-amplified"]).unwrap_err().to_string();
+        assert!(
+            error.contains("--pcr-amplified is for long reads"),
+            "{error}"
+        );
+        for sequencer in ["Nanopore", "PacBio"] {
+            let given = ["--pcr-amplified", "--sequencer", sequencer];
+            assert!(config(&given).unwrap().pcr_amplified);
+        }
     }
 
     #[test]

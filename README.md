@@ -85,6 +85,7 @@ Useful options:
 - `--save-mapping`, then `--reuse-mapping`: map once and profile several ways.
 - `--host` with `--pathogen-table`: filter and annotate the profile for one host.
 - `--estimate-unclassified`: estimate the share of the input reads that the profile does not explain.
+- `--pcr-amplified`: for long-read libraries amplified by PCR, test even coverage against the sample's coverage-to-GC curve.
 
 Run `metax profile --help` for every option.
 
