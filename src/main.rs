@@ -774,7 +774,7 @@ struct IndexArgs {
         value_name = "N",
         default_value = "1",
         help_heading = "Compute resources",
-        help = "Worker threads used for fractional sampling and parallel seed generation."
+        help = "Worker threads for reading the files of --genomes, fractional sampling and seed generation."
     )]
     threads: Option<usize>,
 

@@ -359,9 +359,19 @@ A read counts on a marker gene only when enough of it lies inside the gene; a lo
 
 In a database with genomes of type `genome` and marker genomes, reads from the part of a marker genome that is not indexed can map to the genomes of related species of type `genome`. `metax index` lists up to ten genera that hold species of both; give the species of one genus the same type where possible.
 
-`genes` and `regions` go together in one database when related genomes have the same type, best all genomes of a phylum, for example genes for bacteria and archaea and regions for fungi. When related families differ in type, the marker genes of a genome of type `regions` are not in the database, so reads from them match the genes of its relatives and can make false rows above species there.
+`genes` and `regions` go together in one database when related genomes have the same type, best all genomes of a phylum, for example genes for bacteria and archaea and regions for fungi. When related families differ in type, the marker genes of a genome of type `regions` are not in the database, so reads from them match the genes of its relatives and can make false rows above species there. A genome for which only a few of the marker genes are found is still better given as `regions`, also among relatives of type `genes`.
 
 ### 4.4 Index options
+
+Input and output:
+
+- `REFERENCE_FASTA`: the reference FASTA with the headers of §3.2, plain or gzipped (§4.1).
+- `--genomes DIR` with `--gtdbtk DIR`: in place of a FASTA, a folder of genomes and the output folder of GTDB-Tk for them, or one of its summary tables (§3.5). Repeat `--gtdbtk` for several runs or tables.
+- `-x, --extension`: another extension of the files of `--genomes`, read besides `.fna`, `.fa` and `.fasta` (§3.5). Repeat it for more.
+- `-o, --output`: the database directory to create (§4.1). It must not exist yet.
+- `--reference-type`: what the sequences of the genomes are: `genome` (default), `genes` or `regions` (§4.3).
+- `--reference-type-table`: a table with the reference types of single genomes (§4.3).
+- `-f, --fraction`, `-s, --subsample-seed`, `-l, --segment-length` and `-m, --min-segment-length`: index only a share of each large genome (§4.2).
 
 Seed scheme:
 
@@ -380,7 +390,7 @@ Taxonomy:
 
 Resources:
 
-- `-t, --threads`: worker threads for sampling and parallel seed generation. Default `1`.
+- `-t, --threads`: worker threads for reading the files of `--genomes`, sampling and seed generation. Default `1`.
 - `--seed-chunk-mib`: approximate reference bases held per parallel seeding batch. Default `1024`. A single record larger than this is kept intact.
 - `--temp-dir`: existing directory for large temporary seed partitions and sort stores. Fast local scratch is recommended. Without it, temporaries are created inside the hidden staging area beside `--output`. They are removed after indexing.
 
